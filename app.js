@@ -89,12 +89,12 @@ function renderLogin() {
   $$(".who-pick button").forEach((b) => b.onclick = (e) => { e.preventDefault(); who = b.dataset.u; $("#un").value = who; $$(".who-pick button").forEach((x) => x.classList.toggle("on", x === b)); $("#pw").focus(); });
   const go = async () => {
     if (!who) { $("#err").textContent = "Обери, хто входить"; return; }
-    $("#go").disabled = true;
+    const gb = $("#go"); gb.disabled = true;
     try {
       const r = await api("login", { username: who, password: $("#pw").value });
       S.token = r.token; localStorage.setItem("wed_token", r.token); localStorage.setItem("wed_last", who);
       await reload();
-    } catch (e) { $("#err").textContent = e.message; } finally { $("#go").disabled = false; }
+    } catch (e) { const er = $("#err"); if (er) er.textContent = e.message; } finally { gb.disabled = false; }
   };
   $("#lf").onsubmit = (e) => { e.preventDefault(); go(); };
 }
@@ -211,13 +211,14 @@ function vVenues() {
 function bindSearch() { const q = $("#q"); if (!q) return; q.oninput = () => { S.q = q.value; const p = q.selectionStart; render(); const n = $("#q"); n.focus(); n.setSelectionRange(p, p); }; }
 
 let mapObj = null;
+const pinIcon = (color = "#c9748b", em = "📍") => L.divIcon({ className: "", iconSize: [28, 28], iconAnchor: [14, 28], popupAnchor: [0, -26], html: `<div class="pin" style="background:${color}"><span>${em}</span></div>` });
 function drawMap() {
   const pts = S.items.filter((i) => ["venue", "vendor"].includes(i.kind) && i.lat && i.lng && i.status !== "rejected");
   mapObj = L.map("map", { zoomControl: true }).setView([48.9226, 24.7111], 11);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(mapObj);
   const colors = { chosen: "#7d9a83", shortlist: "#c9748b", offer: "#b8955a", contacted: "#5b7fa6", idea: "#a89a9d" };
   pts.forEach((i) => {
-    const icon = L.divIcon({ className: "", iconSize: [28, 28], iconAnchor: [14, 28], popupAnchor: [0, -26], html: `<div class="pin" style="background:${colors[i.status] || "#a89a9d"}"><span>${KIND_ICON[i.kind]}</span></div>` });
+    const icon = pinIcon(colors[i.status] || "#a89a9d", KIND_ICON[i.kind]);
     const m = L.marker([i.lat, i.lng], { icon }).addTo(mapObj);
     m.bindPopup(`<b>${esc(i.title)}</b><br><span class="pill st-${i.status}">${ST[i.status]}</span> ${i.price_total != null ? fmtMoney(i.price_total, i.currency) : ""}<br>${esc((i.card?.summary || "").slice(0, 140))}<br><button class="btn sm rose" style="margin-top:6px" data-open="${i.id}">Відкрити картку</button>`);
     m.on("popupopen", () => setTimeout(() => { const b = $(`[data-open="${i.id}"]`); if (b) b.onclick = () => openItem(i.id); }, 0));
@@ -455,7 +456,7 @@ function openItem(id) {
   const el = sh.el;
   if (i.lat) setTimeout(() => {
     const m = L.map($("#mm", el), { zoomControl: false, attributionControl: false }).setView([i.lat, i.lng], 14);
-    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(m); L.marker([i.lat, i.lng]).addTo(m);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(m); L.marker([i.lat, i.lng], { icon: pinIcon("#c9748b", KIND_ICON[i.kind]) }).addTo(m);
     m.on("click", () => window.open(`https://www.google.com/maps/search/?api=1&query=${i.lat},${i.lng}`, "_blank"));
   }, 60);
   const refresh = async () => { await reload(true); sh.close(); openItem(i.id); };
@@ -500,7 +501,7 @@ function sheetEdit(i) {
   let lat = i.lat, lng = i.lng, mk = null;
   const m = L.map($("#e-map", sh.el)).setView(lat ? [lat, lng] : [48.9226, 24.7111], lat ? 14 : 10);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(m);
-  const setPt = (a, b) => { lat = a; lng = b; mk ? mk.setLatLng([a, b]) : (mk = L.marker([a, b]).addTo(m)); $("#e-geo-r").textContent = `Точка: ${a.toFixed(5)}, ${b.toFixed(5)}`; };
+  const setPt = (a, b) => { lat = a; lng = b; mk ? mk.setLatLng([a, b]) : (mk = L.marker([a, b], { icon: pinIcon() }).addTo(m)); $("#e-geo-r").textContent = `Точка: ${a.toFixed(5)}, ${b.toFixed(5)}`; };
   if (lat) setPt(+lat, +lng);
   m.on("click", (e) => setPt(e.latlng.lat, e.latlng.lng));
   setTimeout(() => m.invalidateSize(), 80);

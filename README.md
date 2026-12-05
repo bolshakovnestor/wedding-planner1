@@ -16,6 +16,6 @@
 - Сесія весільного додатка — не JWT Supabase, тож нею неможливо викликати таблиці чи функції планера.
 
 ## Деплой
-- Фронтенд: GitHub Pages з гілки `main` (корінь).
+- Фронтенд: GitHub Pages з гілки `gh-pages` → https://bolshakovnestor.github.io/wedding-planner1/ (оновлення: `git push origin main:gh-pages`).
 - Схема БД: `supabase/migrations/`. Функція: `supabase/functions/wedding/` (`verify_jwt=false`, автентифікація — власний токен).
 - ШІ: секрет `ANTHROPIC_API_KEY` проєкту, ліміт $5/міс (`MONTHLY_LIMIT_USD`).
