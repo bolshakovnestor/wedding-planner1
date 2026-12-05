@@ -276,6 +276,36 @@ ${notesText(item.notes).slice(0, 3e3)}`
   }
   return { found: false, searches };
 }
+async function photon(q) {
+  try {
+    const r = await fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(q)}`);
+    if (!r.ok) return null;
+    const f = (await r.json()).features?.[0];
+    return f ? { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0], display: f.properties?.name || "" } : null;
+  } catch (_) {
+    return null;
+  }
+}
+async function geocodeSmart(addr) {
+  const clean = addr.replace(/\b\d{5}\b/g, "").replace(/\s+,/g, ",").replace(/,\s*,/g, ",").replace(/,\s*$/, "").trim();
+  const parts = clean.split(",").map((x) => x.trim()).filter(Boolean);
+  const settlement = parts.find((x) => /^(с\.|смт|м\.|село|місто)/i.test(x));
+  const oblast = parts.find((x) => /област/i.test(x));
+  const street = parts.find((x) => /^(вул|вулиця|просп|пров|пл\.)/i.test(x));
+  const num = parts.find((x) => /^\d+[а-яa-z]?$/i.test(x));
+  const strip = (x) => (x || "").replace(/^(с\.|смт|м\.|село|місто)\s*/i, "");
+  const exact = [clean, [street && street + (num ? " " + num : ""), strip(settlement), oblast].filter(Boolean).join(", ")];
+  for (const q of exact) {
+    const g = await geocode(q) || await photon(q);
+    if (g) return { ...g, approx: false };
+  }
+  if (settlement) {
+    const q = [strip(settlement), oblast || "\u0423\u043A\u0440\u0430\u0457\u043D\u0430"].join(", ");
+    const g = await geocode(q) || await photon(q);
+    if (g) return { ...g, approx: true };
+  }
+  return null;
+}
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   let body = {};
@@ -380,7 +410,7 @@ Deno.serve(async (req) => {
         return json({ path, token: data.token, signedUrl: data.signedUrl });
       }
       case "geocode": {
-        const g = await geocode(String(body.q || ""));
+        const g = await geocodeSmart(String(body.q || ""));
         return json({ result: g });
       }
       // ШІ: картка з відповідей/умов (нова або перерахунок)
@@ -411,7 +441,7 @@ ${raw}`,
         if (card.contacts && !item?.contact) patch.contact = card.contacts;
         if (card.category && !item?.category) patch.category = card.category;
         if (card.address && !item?.lat) {
-          const g = await geocode(`${card.address}${settings.city && !String(card.address).includes(settings.city) ? ", " + settings.city : ""}`) || await geocode(card.address);
+          const g = await geocodeSmart(card.address) || await geocode(`${card.address}, ${settings.city || ""}`);
           if (g) patch = { ...patch, lat: g.lat, lng: g.lng };
         }
         if (item) {
@@ -427,9 +457,9 @@ ${raw}`,
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
         const r = await locate(uid, item, settings);
         if (!r.found || !(r.address || r.lat && r.lng)) return json({ error: "\u041D\u0435 \u0437\u043D\u0430\u0439\u0448\u043E\u0432 \u0430\u0434\u0440\u0435\u0441\u0443 \u0432 \u0456\u043D\u0442\u0435\u0440\u043D\u0435\u0442\u0456. \u0412\u043F\u0438\u0448\u0438 \u0457\u0457 \u0432\u0440\u0443\u0447\u043D\u0443 \u0432 \xAB\u0420\u0435\u0434\u0430\u0433\u0443\u0432\u0430\u0442\u0438\xBB \u0430\u0431\u043E \u043F\u043E\u0441\u0442\u0430\u0432 \u0442\u043E\u0447\u043A\u0443 \u043D\u0430 \u043A\u0430\u0440\u0442\u0456." }, 404);
-        let pt = r.address ? await geocode(r.address) || await geocode(String(r.address).split(",").slice(-3).join(",")) : null;
+        let pt = r.address ? await geocodeSmart(r.address) : null;
         const inUA = (a, b) => a > 44 && a < 53 && b > 22 && b < 41;
-        if (!pt && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, display: "" };
+        if ((!pt || pt.approx) && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, approx: false };
         const patch = { address: r.address || item.address, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
         if (pt) {
           patch.lat = pt.lat;
@@ -440,7 +470,7 @@ ${raw}`,
         patch.links = links;
         const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
         await log(uid, "ai", "wed_items", item.id, `\u0428\u0406 \u0437\u043D\u0430\u0439\u0448\u043E\u0432 \u0430\u0434\u0440\u0435\u0441\u0443 \xAB${item.title}\xBB: ${r.address || "\u043A\u043E\u043E\u0440\u0434\u0438\u043D\u0430\u0442\u0438"}`);
-        return json({ row: data, located: !!pt, address: r.address, note: r.note, source: r.source });
+        return json({ row: data, located: !!pt, approx: !!pt?.approx, address: r.address, note: r.note, source: r.source });
       }
       case "ai_edit": {
         const settings = await getSettings();

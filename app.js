@@ -415,7 +415,7 @@ async function locateItem(id, quiet) {
   const d = await api("load").catch(() => null); const it = d?.items.find((x) => x.id === id);
   if (it && it.lat) return;
   busy(false); busy(true, "ШІ шукає адресу в Instagram і Google… ~30 с");
-  try { const r = await api("ai_locate", { id }); toast(r.located ? `📍 Знайдено: ${r.address}` : `Адреса: ${r.address || "—"}, але точку на карті не визначено — постав вручну`); }
+  try { const r = await api("ai_locate", { id }); toast(r.located ? `📍 ${r.approx ? "Приблизно (центр населеного пункту) — уточни точку в «Редагувати»" : "Знайдено"}: ${r.address}` : `Адреса: ${r.address || "—"}, але точку на карті не визначено — постав вручну`); }
   catch (e) { if (!quiet) toast(e.message); else toast("Адресу автоматично не знайдено — додай у «Редагувати»"); }
   finally { busy(false); }
 }

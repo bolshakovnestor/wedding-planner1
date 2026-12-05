@@ -244,6 +244,32 @@ async function locate(uid: string, item: any, settings: any) {
   return { found: false, searches };
 }
 
+// кілька спроб: повна адреса → без індексу → вулиця+село → село+область; Nominatim, потім Photon
+async function photon(q: string) {
+  try {
+    const r = await fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(q)}`);
+    if (!r.ok) return null;
+    const f = (await r.json()).features?.[0];
+    return f ? { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0], display: f.properties?.name || "" } : null;
+  } catch (_) { return null; }
+}
+async function geocodeSmart(addr: string) {
+  const clean = addr.replace(/\b\d{5}\b/g, "").replace(/\s+,/g, ",").replace(/,\s*,/g, ",").replace(/,\s*$/, "").trim();
+  const parts = clean.split(",").map((x) => x.trim()).filter(Boolean);
+  const settlement = parts.find((x) => /^(с\.|смт|м\.|село|місто)/i.test(x));
+  const oblast = parts.find((x) => /област/i.test(x));
+  const street = parts.find((x) => /^(вул|вулиця|просп|пров|пл\.)/i.test(x));
+  const num = parts.find((x) => /^\d+[а-яa-z]?$/i.test(x));
+  const strip = (x?: string) => (x || "").replace(/^(с\.|смт|м\.|село|місто)\s*/i, "");
+  const exact = [clean, [street && street + (num ? " " + num : ""), strip(settlement), oblast].filter(Boolean).join(", ")];
+  for (const q of exact) { const g = await geocode(q) || await photon(q); if (g) return { ...g, approx: false }; }
+  if (settlement) {
+    const q = [strip(settlement), oblast || "Україна"].join(", ");
+    const g = await geocode(q) || await photon(q); if (g) return { ...g, approx: true };
+  }
+  return null;
+}
+
 // ---------- обробник ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -352,7 +378,7 @@ Deno.serve(async (req) => {
       }
 
       case "geocode": {
-        const g = await geocode(String(body.q || ""));
+        const g = await geocodeSmart(String(body.q || ""));
         return json({ result: g });
       }
 
@@ -372,7 +398,7 @@ Deno.serve(async (req) => {
         if (card.contacts && !item?.contact) patch.contact = card.contacts;
         if (card.category && !item?.category) patch.category = card.category;
         if (card.address && !(item?.lat)) {
-          const g = await geocode(`${card.address}${settings.city && !String(card.address).includes(settings.city) ? ", " + settings.city : ""}`) || await geocode(card.address);
+          const g = await geocodeSmart(card.address) || await geocode(`${card.address}, ${settings.city || ""}`);
           if (g) patch = { ...patch, lat: g.lat, lng: g.lng };
         }
         if (item) {
@@ -389,16 +415,16 @@ Deno.serve(async (req) => {
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
         const r = await locate(uid, item, settings);
         if (!r.found || !(r.address || (r.lat && r.lng))) return json({ error: "Не знайшов адресу в інтернеті. Впиши її вручну в «Редагувати» або постав точку на карті." }, 404);
-        let pt = r.address ? (await geocode(r.address) || await geocode(String(r.address).split(",").slice(-3).join(","))) : null;
+        let pt: any = r.address ? await geocodeSmart(r.address) : null;
         const inUA = (a: number, b: number) => a > 44 && a < 53 && b > 22 && b < 41;
-        if (!pt && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, display: "" };
+        if ((!pt || pt.approx) && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, approx: false };
         const patch: Record<string, unknown> = { address: r.address || item.address, updated_by: uid, updated_at: new Date().toISOString() };
         if (pt) { patch.lat = pt.lat; patch.lng = pt.lng; }
         const links = [...(item.links || [])]; if (r.source && !links.includes(r.source) && r.source !== item.url) links.push(r.source);
         patch.links = links;
         const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
         await log(uid, "ai", "wed_items", item.id, `ШІ знайшов адресу «${item.title}»: ${r.address || "координати"}`);
-        return json({ row: data, located: !!pt, address: r.address, note: r.note, source: r.source });
+        return json({ row: data, located: !!pt, approx: !!pt?.approx, address: r.address, note: r.note, source: r.source });
       }
 
       case "ai_edit": {
