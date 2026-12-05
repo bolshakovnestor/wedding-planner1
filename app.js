@@ -400,8 +400,13 @@ function sheetNewOffer(kind) {
     await run(async () => {
       const r = await save("wed_items", row);
       if (row.address) { const g = await api("geocode", { q: geoQ(row.address) }).catch(() => null); if (g?.result) await save("wed_items", { title, lat: g.result.lat, lng: g.result.lng }, r.row.id); }
-      if (text && $("#n-ai").checked) { busy(false); busy(true, "ШІ складає картку… ~20 с"); await api("ai_card", { id: r.row.id }); }
-      sh.close(); await reload(); openItem(r.row.id);
+      sh.close();
+      if (text && $("#n-ai").checked) {
+        busy(false); busy(true, "ШІ складає картку… ~20 с");
+        try { await api("ai_card", { id: r.row.id }); }
+        catch (e) { toast("Локацію збережено, але картку ШІ не зроблено: " + e.message + ". Натисни «↻ ШІ» в картці."); }
+      }
+      await reload(); openItem(r.row.id);
     }, "Зберігаю…");
   };
 }
@@ -452,7 +457,7 @@ function openItem(id) {
     <textarea class="in" id="r-text" style="margin-top:10px;min-height:80px" placeholder="${isOffer ? "Нова відповідь від них / уточнення умов" : "Нотатка"}"></textarea>
     <div class="row" style="margin-top:8px"><button class="btn ghost grow" id="r-add">Додати</button>${isOffer ? `<button class="btn rose grow" id="r-add-ai">Додати й оновити картку</button>` : ""}</div>
     <div style="margin:16px 0 8px">${whoLine(i)}</div>
-    <div class="row"><button class="btn ghost grow" id="i-edit">✏️ Редагувати</button>${isOffer && i.card ? `<button class="btn ghost" id="i-regen" title="Перерахувати картку з усіх відповідей">↻ ШІ</button>` : ""}<button class="btn danger" id="i-del">🗑</button></div>`);
+    <div class="row"><button class="btn ghost grow" id="i-edit">✏️ Редагувати</button>${isOffer && (i.notes || []).length ? `<button class="btn ghost" id="i-regen" title="Перерахувати картку з усіх відповідей">↻ ШІ</button>` : ""}<button class="btn danger" id="i-del">🗑</button></div>`);
   const el = sh.el;
   if (i.lat) setTimeout(() => {
     const m = L.map($("#mm", el), { zoomControl: false, attributionControl: false }).setView([i.lat, i.lng], 14);

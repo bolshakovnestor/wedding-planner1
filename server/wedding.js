@@ -1,0 +1,431 @@
+// supabase/functions/wedding/index.ts
+import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+var cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-wed-token",
+  "Access-Control-Allow-Methods": "POST, OPTIONS"
+};
+var json = (b, status = 200) => new Response(JSON.stringify(b), { status, headers: { ...cors, "Content-Type": "application/json" } });
+var db = createClient(Deno.env.get("SUPABASE_URL"), Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"), {
+  auth: { persistSession: false }
+});
+var BUCKET = "wedding-files";
+var MODEL_SMART = "claude-sonnet-5-5";
+var MODEL_FAST = "claude-haiku-5-5";
+var PRICES = { "claude-haiku-5-5": [0.1, 0.5], "claude-sonnet-5-5": [2, 10] };
+var MONTHLY_LIMIT_USD = 5;
+var secretCache = null;
+async function secret() {
+  if (secretCache) return secretCache;
+  const { data } = await db.from("wed_config").select("value").eq("key", "token_secret").single();
+  secretCache = data.value;
+  return secretCache;
+}
+var b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+async function hmac(data) {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(await secret()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return b64u(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data)));
+}
+async function makeToken(uid) {
+  const payload = b64u(new TextEncoder().encode(JSON.stringify({ uid, exp: Date.now() + 120 * 864e5 })));
+  return `${payload}.${await hmac(payload)}`;
+}
+async function readToken(tok) {
+  if (!tok || !tok.includes(".")) return null;
+  const [payload, sig] = tok.split(".");
+  if (await hmac(payload) !== sig) return null;
+  const p = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(payload.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
+  if (!p.uid || p.exp < Date.now()) return null;
+  const { data } = await db.from("wed_users").select("id,username,display_name,color").eq("id", p.uid).maybeSingle();
+  return data;
+}
+var COLS = {
+  wed_items: ["kind", "category", "title", "status", "price_total", "currency", "address", "lat", "lng", "url", "links", "contact", "notes", "card", "tags", "rating", "due_date", "done", "image_path", "sort", "archived"],
+  wed_guests: ["side", "name", "relation", "group_name", "phone", "plus_ones", "kids", "status", "table_no", "notes"],
+  wed_settings: ["wedding_date", "city", "guests_est", "budget", "currency", "notes"]
+};
+var pick = (table, row) => Object.fromEntries(Object.entries(row || {}).filter(([k]) => COLS[table].includes(k)));
+var KIND_UA = { venue: "\u043B\u043E\u043A\u0430\u0446\u0456\u044E", vendor: "\u043F\u0456\u0434\u0440\u044F\u0434\u043D\u0438\u043A\u0430", reel: "\u0440\u0456\u043B\u0437", reference: "\u0440\u0435\u0444\u0435\u0440\u0435\u043D\u0441", wish: "\u043F\u043E\u0431\u0430\u0436\u0430\u043D\u043D\u044F", task: "\u0437\u0430\u0434\u0430\u0447\u0443" };
+async function log(uid, action, entity, entity_id, summary) {
+  await db.from("wed_activity").insert({ user_id: uid, action, entity, entity_id, summary });
+}
+async function claude(uid, task, model, system, user, maxTokens = 3e3, tool) {
+  const key = Deno.env.get("ANTHROPIC_API_KEY");
+  if (!key) throw new Error("\u041D\u0435\u043C\u0430\u0454 ANTHROPIC_API_KEY \u0443 \u0441\u0435\u043A\u0440\u0435\u0442\u0430\u0445 Supabase");
+  const start = /* @__PURE__ */ new Date();
+  start.setDate(1);
+  start.setHours(0, 0, 0, 0);
+  const { data: used } = await db.from("wed_ai_usage").select("cost_usd").gte("created_at", start.toISOString());
+  const spent = (used || []).reduce((s, r) => s + Number(r.cost_usd), 0);
+  if (spent >= MONTHLY_LIMIT_USD) throw new Error(`\u041B\u0456\u043C\u0456\u0442 \u0428\u0406 \u043D\u0430 \u043C\u0456\u0441\u044F\u0446\u044C ($${MONTHLY_LIMIT_USD}) \u0432\u0438\u0447\u0435\u0440\u043F\u0430\u043D\u043E`);
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      system,
+      messages: [{ role: "user", content: user }],
+      ...tool ? { tools: [tool], tool_choice: { type: "tool", name: tool.name } } : {}
+    })
+  });
+  const out = await res.json();
+  if (!res.ok) throw new Error(`Claude API: ${out?.error?.message || res.status}`);
+  const u = out.usage || {};
+  const [pi, po] = PRICES[model] || [2, 10];
+  await db.from("wed_ai_usage").insert({
+    user_id: uid,
+    task,
+    model,
+    input_tokens: u.input_tokens || 0,
+    output_tokens: u.output_tokens || 0,
+    cost_usd: ((u.input_tokens || 0) * pi + (u.output_tokens || 0) * po) / 1e6
+  });
+  if (tool) {
+    const tu = (out.content || []).find((c) => c.type === "tool_use");
+    if (!tu) throw new Error("\u0428\u0406 \u043D\u0435 \u043F\u043E\u0432\u0435\u0440\u043D\u0443\u0432 \u043A\u0430\u0440\u0442\u043A\u0443, \u0441\u043F\u0440\u043E\u0431\u0443\u0439 \u0449\u0435 \u0440\u0430\u0437");
+    if (out.stop_reason === "max_tokens") throw new Error("\u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u044C \u0428\u0406 \u043E\u0431\u0440\u0456\u0437\u0430\u043B\u0430\u0441\u044C \u2014 \u0442\u0435\u043A\u0441\u0442 \u0437\u0430\u0434\u043E\u0432\u0433\u0438\u0439, \u0441\u043F\u0440\u043E\u0431\u0443\u0439 \u0449\u0435 \u0440\u0430\u0437");
+    return tu.input;
+  }
+  return (out.content || []).filter((c) => c.type === "text").map((c) => c.text).join("");
+}
+var S_ = (d = "") => ({ type: ["string", "null"], description: d });
+var A_ = (d = "") => ({ type: "array", items: { type: "string" }, description: d });
+var CARD_TOOL = {
+  name: "save_card",
+  description: "\u0417\u0431\u0435\u0440\u0435\u0433\u0442\u0438 \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u043E\u0432\u0430\u043D\u0443 \u043A\u0430\u0440\u0442\u043A\u0443 \u043F\u0440\u043E\u043F\u043E\u0437\u0438\u0446\u0456\u0457",
+  input_schema: {
+    type: "object",
+    properties: {
+      title: S_("\u043D\u0430\u0437\u0432\u0430"),
+      category: S_("\u043A\u0430\u0442\u0435\u0433\u043E\u0440\u0456\u044F"),
+      summary: S_("2-3 \u0440\u0435\u0447\u0435\u043D\u043D\u044F \u2014 \u0433\u043E\u043B\u043E\u0432\u043D\u0435 \u043F\u0440\u043E \u043F\u0440\u043E\u043F\u043E\u0437\u0438\u0446\u0456\u044E"),
+      address: S_("\u0430\u0434\u0440\u0435\u0441\u0430 \u0430\u0431\u043E null"),
+      contacts: S_("\u043A\u043E\u043D\u0442\u0430\u043A\u0442\u0438 \u0430\u0431\u043E null"),
+      capacity: S_("\u043C\u0456\u0441\u0442\u043A\u0456\u0441\u0442\u044C/\u043E\u0431\u0441\u044F\u0433 \u0430\u0431\u043E null"),
+      prices: { type: "array", items: { type: "object", properties: { name: { type: "string" }, amount: { type: ["number", "null"] }, unit: S_(), note: S_() }, required: ["name"] } },
+      estimate: { type: "object", properties: { total: { type: ["number", "null"] }, currency: { type: "string" }, breakdown: A_("\u043A\u0440\u043E\u043A\u0438 \u0440\u043E\u0437\u0440\u0430\u0445\u0443\u043D\u043A\u0443 \u0437 \u0447\u0438\u0441\u043B\u0430\u043C\u0438"), assumptions: A_("\u043F\u0440\u0438\u043F\u0443\u0449\u0435\u043D\u043D\u044F") }, required: ["total"] },
+      deposit: S_(),
+      included: A_(),
+      not_included: A_(),
+      conditions: A_(),
+      pros: A_(),
+      cons: A_(),
+      questions: A_(),
+      tags: A_()
+    },
+    required: ["title", "summary", "prices", "estimate", "included", "not_included", "conditions", "pros", "cons", "questions"]
+  }
+};
+var REEL_TOOL = {
+  name: "save_idea",
+  description: "\u0417\u0431\u0435\u0440\u0435\u0433\u0442\u0438 \u0456\u0434\u0435\u044E \u0437 \u0440\u0456\u043B\u0437\u0430",
+  input_schema: {
+    type: "object",
+    properties: { ok: { type: "boolean", description: "false, \u044F\u043A\u0449\u043E \u0437 \u043E\u043F\u0438\u0441\u0443 \u0456\u0434\u0435\u044E \u043D\u0435 \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u0442\u0438" }, title: S_(), idea: S_(), category: S_(), how: S_(), tags: A_() },
+    required: ["ok"]
+  }
+};
+var CARD_SCHEMA = `{
+  "title": "\u043D\u0430\u0437\u0432\u0430",
+  "category": "\u043A\u0430\u0442\u0435\u0433\u043E\u0440\u0456\u044F (\u0434\u043B\u044F \u043F\u0456\u0434\u0440\u044F\u0434\u043D\u0438\u043A\u0430: \u0424\u043E\u0442\u043E\u0433\u0440\u0430\u0444, \u0412\u0456\u0434\u0435\u043E\u0433\u0440\u0430\u0444, \u0412\u0435\u0434\u0443\u0447\u0438\u0439, \u041C\u0443\u0437\u0438\u043A\u0430/DJ, \u0414\u0435\u043A\u043E\u0440 \u0456 \u0444\u043B\u043E\u0440\u0438\u0441\u0442\u0438\u043A\u0430, \u0422\u043E\u0440\u0442 \u0456 \u0441\u043E\u043B\u043E\u0434\u043A\u0435, \u041A\u0435\u0439\u0442\u0435\u0440\u0438\u043D\u0433, \u0422\u0440\u0430\u043D\u0441\u043F\u043E\u0440\u0442, \u0421\u0443\u043A\u043D\u044F, \u041A\u043E\u0441\u0442\u044E\u043C, \u041E\u0431\u0440\u0443\u0447\u043A\u0438, \u041C\u0430\u043A\u0456\u044F\u0436 \u0456 \u0437\u0430\u0447\u0456\u0441\u043A\u0430, \u041F\u043E\u043B\u0456\u0433\u0440\u0430\u0444\u0456\u044F, \u0406\u043D\u0448\u0435; \u0434\u043B\u044F \u043B\u043E\u043A\u0430\u0446\u0456\u0457: \u0420\u0435\u0441\u0442\u043E\u0440\u0430\u043D, \u0421\u0430\u0434\u0438\u0431\u0430/\u043A\u043E\u0442\u0435\u0434\u0436, \u0428\u0430\u0442\u0440\u043E/\u043F\u0440\u043E\u0441\u0442\u043E \u043D\u0435\u0431\u0430, \u0411\u0430\u043D\u043A\u0435\u0442\u043D\u0430 \u0437\u0430\u043B\u0430, \u0406\u043D\u0448\u0435)",
+  "summary": "2-3 \u0440\u0435\u0447\u0435\u043D\u043D\u044F \u2014 \u0433\u043E\u043B\u043E\u0432\u043D\u0435 \u043F\u0440\u043E \u043F\u0440\u043E\u043F\u043E\u0437\u0438\u0446\u0456\u044E",
+  "address": "\u0430\u0434\u0440\u0435\u0441\u0430 \u0430\u0431\u043E null",
+  "contacts": "\u0442\u0435\u043B\u0435\u0444\u043E\u043D\u0438/\u043C\u0435\u0441\u0435\u043D\u0434\u0436\u0435\u0440\u0438/\u0456\u043C\u0435\u043D\u0430 \u0430\u0431\u043E null",
+  "capacity": "\u043C\u0456\u0441\u0442\u043A\u0456\u0441\u0442\u044C/\u043E\u0431\u0441\u044F\u0433 (\u0442\u0435\u043A\u0441\u0442\u043E\u043C) \u0430\u0431\u043E null",
+  "prices": [{"name": "\u043F\u043E\u0437\u0438\u0446\u0456\u044F", "amount": 0, "unit": "\u0437\u0430 \u043E\u0441\u043E\u0431\u0443|\u0437\u0430 \u043F\u043E\u0434\u0456\u044E|\u0437\u0430 \u0433\u043E\u0434\u0438\u043D\u0443|\u0437\u0430 \u0448\u0442|\u0456\u043D\u0448\u0435", "note": "\u0443\u0442\u043E\u0447\u043D\u0435\u043D\u043D\u044F"}],
+  "estimate": {"total": 0, "currency": "UAH", "breakdown": ["\u0440\u044F\u0434\u043E\u043A \u0440\u043E\u0437\u0440\u0430\u0445\u0443\u043D\u043A\u0443 \u0437 \u0447\u0438\u0441\u043B\u0430\u043C\u0438"], "assumptions": ["\u043F\u0440\u0438\u043F\u0443\u0449\u0435\u043D\u043D\u044F"]},
+  "deposit": "\u0443\u043C\u043E\u0432\u0438 \u043F\u0435\u0440\u0435\u0434\u043E\u043F\u043B\u0430\u0442\u0438 \u0430\u0431\u043E null",
+  "included": ["\u0449\u043E \u0432\u0445\u043E\u0434\u0438\u0442\u044C"],
+  "not_included": ["\u0449\u043E \u0442\u0440\u0435\u0431\u0430 \u043E\u043A\u0440\u0435\u043C\u043E"],
+  "conditions": ["\u0432\u0430\u0436\u043B\u0438\u0432\u0456 \u0443\u043C\u043E\u0432\u0438: \u0433\u043E\u0434\u0438\u043D\u0438, \u043A\u043E\u0440\u043A\u043E\u0432\u0438\u0439 \u0437\u0431\u0456\u0440, \u043E\u0431\u043C\u0435\u0436\u0435\u043D\u043D\u044F, \u0448\u0442\u0440\u0430\u0444\u0438, \u0434\u0435\u0434\u043B\u0430\u0439\u043D\u0438"],
+  "pros": ["\u0441\u0438\u043B\u044C\u043D\u0456 \u0441\u0442\u043E\u0440\u043E\u043D\u0438"],
+  "cons": ["\u0441\u043B\u0430\u0431\u043A\u0456 \u0441\u0442\u043E\u0440\u043E\u043D\u0438 / \u0440\u0438\u0437\u0438\u043A\u0438"],
+  "questions": ["\u0449\u043E \u0449\u0435 \u0443\u0442\u043E\u0447\u043D\u0438\u0442\u0438"],
+  "tags": ["\u043A\u043E\u0440\u043E\u0442\u043A\u0456 \u0442\u0435\u0433\u0438"]
+}`;
+function cardSystem(settings) {
+  return `\u0422\u0438 \u2014 \u043F\u043E\u043C\u0456\u0447\u043D\u0438\u043A \u0437 \u043F\u043B\u0430\u043D\u0443\u0432\u0430\u043D\u043D\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F \u0412\u0456\u043A\u0443\u0441\u0456 \u0439 \u041D\u0435\u0441\u0442\u043E\u0440\u0430 (\u0423\u043A\u0440\u0430\u0457\u043D\u0430). \u0414\u0430\u0442\u0430 \u0432\u0435\u0441\u0456\u043B\u043B\u044F: ${settings.wedding_date || "\u043D\u0435 \u0432\u0438\u0437\u043D\u0430\u0447\u0435\u043D\u043E"}, \u043C\u0456\u0441\u0442\u043E: ${settings.city || "\u2014"}, \u043E\u0440\u0456\u0454\u043D\u0442\u043E\u0432\u043D\u043E \u0433\u043E\u0441\u0442\u0435\u0439: ${settings.guests_est || "\u2014"}, \u0432\u0430\u043B\u044E\u0442\u0430: ${settings.currency || "UAH"}.
+\u0422\u0432\u043E\u0454 \u0437\u0430\u0432\u0434\u0430\u043D\u043D\u044F \u2014 \u0437\u0440\u043E\u0431\u0438\u0442\u0438 \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u043E\u0432\u0430\u043D\u0443 \u043A\u0430\u0440\u0442\u043A\u0443 \u043F\u0440\u043E\u043F\u043E\u0437\u0438\u0446\u0456\u0457 \u043B\u0438\u0448\u0435 \u0437 \u043D\u0430\u0434\u0430\u043D\u0438\u0445 \u0444\u0430\u043A\u0442\u0456\u0432. \u041D\u0456\u0447\u043E\u0433\u043E \u043D\u0435 \u0432\u0438\u0433\u0430\u0434\u0443\u0439: \u044F\u043A\u0449\u043E \u0434\u0430\u043D\u0438\u0445 \u043D\u0435\u043C\u0430\u0454 \u2014 null \u0430\u0431\u043E \u043F\u043E\u0440\u043E\u0436\u043D\u0456\u0439 \u043C\u0430\u0441\u0438\u0432, \u0430 \u0432\u0456\u0434\u0441\u0443\u0442\u043D\u0454 \u0432\u0438\u043D\u0435\u0441\u0438 \u0432 "questions".
+\u041A\u043E\u0448\u0442\u043E\u0440\u0438\u0441 "estimate.total" \u0440\u0430\u0445\u0443\u0439 \u0434\u043B\u044F \u0437\u0430\u044F\u0432\u043B\u0435\u043D\u043E\u0457 \u043A\u0456\u043B\u044C\u043A\u043E\u0441\u0442\u0456 \u0433\u043E\u0441\u0442\u0435\u0439 \u0456 \u0434\u0430\u0442\u0438, \u043B\u0438\u0448\u0435 \u0437 \u0446\u0456\u043D \u0443 \u0442\u0435\u043A\u0441\u0442\u0456; \u043A\u043E\u0436\u0435\u043D \u043A\u0440\u043E\u043A \u0440\u043E\u0437\u0440\u0430\u0445\u0443\u043D\u043A\u0443 \u2014 \u0443 breakdown \u0437 \u0447\u0438\u0441\u043B\u0430\u043C\u0438; \u0443\u0441\u0435 \u043D\u0435\u043E\u0447\u0435\u0432\u0438\u0434\u043D\u0435 \u2014 \u0432 assumptions. \u042F\u043A\u0449\u043E \u0446\u0456\u043D\u0438 \u043D\u0435\u0432\u0456\u0434\u043E\u043C\u0456 \u2014 total = null.
+\u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0430\u0439 \u0443\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u043E\u044E. \u0417\u0430\u043F\u043E\u0432\u043D\u0438 \u043A\u0430\u0440\u0442\u043A\u0443 \u0447\u0435\u0440\u0435\u0437 \u0456\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442 save_card \u0437\u0430 \u0442\u0430\u043A\u043E\u044E \u0441\u0442\u0440\u0443\u043A\u0442\u0443\u0440\u043E\u044E:
+${CARD_SCHEMA}`;
+}
+async function getSettings() {
+  const { data } = await db.from("wed_settings").select("*").eq("id", 1).single();
+  return data || {};
+}
+function notesText(notes) {
+  return (notes || []).map((n) => `[${(n.at || "").slice(0, 10)} ${n.by_name || ""}] ${n.text}`).join("\n\n");
+}
+async function fetchReelMeta(url) {
+  const meta = {};
+  try {
+    if (/tiktok\.com/i.test(url)) {
+      const r = await fetch(`https://www.tiktok.com/oembed?url=${encodeURIComponent(url)}`);
+      if (r.ok) {
+        const j = await r.json();
+        meta.title = j.title || "";
+        meta.author = j.author_name || "";
+        meta.thumb = j.thumbnail_url || "";
+      }
+    }
+    if (!meta.title) {
+      const r = await fetch(url, { headers: { "User-Agent": "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)", "Accept-Language": "uk,en;q=0.8" }, redirect: "follow" });
+      const html = (await r.text()).slice(0, 4e5);
+      const og = (p) => {
+        const m = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${p}["'][^>]+content=["']([^"']*)["']`, "i")) || html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${p}["']`, "i"));
+        return m ? m[1].replace(/&quot;/g, '"').replace(/&#039;|&#x27;/g, "'").replace(/&amp;/g, "&").replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16))) : "";
+      };
+      meta.title = meta.title || og("og:title");
+      meta.description = og("og:description") || og("description");
+      meta.thumb = meta.thumb || og("og:image");
+    }
+  } catch (_) {
+  }
+  return meta;
+}
+async function geocode(q) {
+  const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&accept-language=uk&q=${encodeURIComponent(q)}`, {
+    headers: { "User-Agent": "wedding-planner-vn/1.0 (personal use)" }
+  });
+  if (!r.ok) return null;
+  const j = await r.json();
+  return j[0] ? { lat: +j[0].lat, lng: +j[0].lon, display: j[0].display_name } : null;
+}
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  let body = {};
+  try {
+    body = await req.json();
+  } catch (_) {
+  }
+  try {
+    if (body.action === "login") {
+      const uname = String(body.username || "").trim().toLowerCase();
+      const since = new Date(Date.now() - 15 * 6e4).toISOString();
+      const { count } = await db.from("wed_activity").select("id", { count: "exact", head: true }).eq("action", "login_fail").eq("entity_id", uname).gte("created_at", since);
+      if ((count || 0) >= 8) return json({ error: "\u0417\u0430\u0431\u0430\u0433\u0430\u0442\u043E \u0441\u043F\u0440\u043E\u0431. \u0421\u043F\u0440\u043E\u0431\u0443\u0439 \u0447\u0435\u0440\u0435\u0437 15 \u0445\u0432\u0438\u043B\u0438\u043D." }, 429);
+      const { data } = await db.rpc("wed_login", { p_username: uname, p_password: String(body.password || "") });
+      const u = data?.[0];
+      if (!u) {
+        await db.from("wed_activity").insert({ action: "login_fail", entity: "auth", entity_id: uname, summary: "\u043D\u0435\u0432\u0434\u0430\u043B\u0430 \u0441\u043F\u0440\u043E\u0431\u0430 \u0432\u0445\u043E\u0434\u0443" });
+        return json({ error: "\u041D\u0435\u0432\u0456\u0440\u043D\u0435 \u0456\u043C'\u044F \u0430\u0431\u043E \u043F\u0430\u0440\u043E\u043B\u044C" }, 401);
+      }
+      return json({ token: await makeToken(u.id), user: u });
+    }
+    const me = await readToken(req.headers.get("x-wed-token"));
+    if (!me) return json({ error: "AUTH" }, 401);
+    const uid = me.id;
+    switch (body.action) {
+      case "load": {
+        const [items, guests, settings, users, activity, usage] = await Promise.all([
+          db.from("wed_items").select("*").eq("archived", false).order("sort").order("created_at", { ascending: false }),
+          db.from("wed_guests").select("*").order("created_at"),
+          getSettings(),
+          db.from("wed_users").select("id,username,display_name,color"),
+          db.from("wed_activity").select("*").neq("action", "login_fail").order("created_at", { ascending: false }).limit(150),
+          db.from("wed_ai_usage").select("cost_usd,created_at").gte("created_at", new Date((/* @__PURE__ */ new Date()).getFullYear(), (/* @__PURE__ */ new Date()).getMonth(), 1).toISOString())
+        ]);
+        const paths = (items.data || []).map((i) => i.image_path).filter(Boolean);
+        let urls = {};
+        if (paths.length) {
+          const { data } = await db.storage.from(BUCKET).createSignedUrls(paths, 60 * 60 * 24);
+          urls = Object.fromEntries((data || []).filter((d) => d.signedUrl).map((d) => [d.path, d.signedUrl]));
+        }
+        return json({
+          me,
+          items: (items.data || []).map((i) => ({ ...i, image_url: i.image_path ? urls[i.image_path] || null : null })),
+          guests: guests.data || [],
+          settings,
+          users: users.data || [],
+          activity: activity.data || [],
+          ai_spent: (usage.data || []).reduce((s, r) => s + Number(r.cost_usd), 0)
+        });
+      }
+      case "save": {
+        const table = body.table;
+        if (!COLS[table]) return json({ error: "bad table" }, 400);
+        const row = pick(table, body.row);
+        if (table === "wed_settings") {
+          await db.from("wed_settings").update({ ...row, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", 1);
+          await log(uid, "update", "settings", "1", "\u043E\u043D\u043E\u0432\u0438\u0432(\u043B\u0430) \u043D\u0430\u043B\u0430\u0448\u0442\u0443\u0432\u0430\u043D\u043D\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F");
+          return json({ ok: true });
+        }
+        const label = table === "wed_guests" ? `\u0433\u043E\u0441\u0442\u044F \xAB${row.name ?? ""}\xBB` : `${KIND_UA[String(row.kind)] || "\u0437\u0430\u043F\u0438\u0441"} \xAB${row.title ?? ""}\xBB`;
+        if (body.id) {
+          const { data: old } = await db.from(table).select("*").eq("id", body.id).single();
+          const { data: data2, error: error2 } = await db.from(table).update({ ...row, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", body.id).select("*").single();
+          if (error2) throw error2;
+          const changed = Object.keys(row).filter((k) => JSON.stringify(old?.[k]) !== JSON.stringify(row[k]));
+          if (changed.length) {
+            const name = table === "wed_guests" ? `\u0433\u043E\u0441\u0442\u044F \xAB${data2.name}\xBB` : `${KIND_UA[data2.kind] || "\u0437\u0430\u043F\u0438\u0441"} \xAB${data2.title}\xBB`;
+            const what = changed.includes("status") ? ` \u2192 \u0441\u0442\u0430\u0442\u0443\u0441 \xAB${data2.status}\xBB` : changed.includes("notes") ? " (\u043D\u043E\u0432\u0430 \u0432\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u044C/\u043D\u043E\u0442\u0430\u0442\u043A\u0430)" : "";
+            await log(uid, row.archived ? "delete" : "update", table, body.id, `\u0437\u043C\u0456\u043D\u0438\u0432(\u043B\u0430) ${name}${what}`);
+          }
+          return json({ row: data2 });
+        }
+        const { data, error } = await db.from(table).insert({ ...row, created_by: uid, updated_by: uid }).select("*").single();
+        if (error) throw error;
+        await log(uid, "create", table, data.id, `\u0434\u043E\u0434\u0430\u0432(\u043B\u0430) ${label}`);
+        return json({ row: data });
+      }
+      case "delete": {
+        const table = body.table;
+        if (!["wed_items", "wed_guests"].includes(table)) return json({ error: "bad table" }, 400);
+        const { data: old } = await db.from(table).select("*").eq("id", body.id).single();
+        if (table === "wed_items") {
+          await db.from(table).update({ archived: true, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() }).eq("id", body.id);
+        } else {
+          await db.from(table).delete().eq("id", body.id);
+        }
+        const name = table === "wed_guests" ? `\u0433\u043E\u0441\u0442\u044F \xAB${old?.name}\xBB` : `${KIND_UA[old?.kind] || "\u0437\u0430\u043F\u0438\u0441"} \xAB${old?.title}\xBB`;
+        await log(uid, "delete", table, body.id, `\u0432\u0438\u0434\u0430\u043B\u0438\u0432(\u043B\u0430) ${name}`);
+        return json({ ok: true });
+      }
+      case "restore": {
+        await db.from("wed_items").update({ archived: false, updated_by: uid }).eq("id", body.id);
+        const { data } = await db.from("wed_items").select("kind,title").eq("id", body.id).single();
+        await log(uid, "update", "wed_items", body.id, `\u0432\u0456\u0434\u043D\u043E\u0432\u0438\u0432(\u043B\u0430) ${KIND_UA[data?.kind] || "\u0437\u0430\u043F\u0438\u0441"} \xAB${data?.title}\xBB`);
+        return json({ ok: true });
+      }
+      case "upload_url": {
+        const ext = String(body.ext || "jpg").replace(/[^a-z0-9]/gi, "").slice(0, 5) || "jpg";
+        const path = `refs/${crypto.randomUUID()}.${ext}`;
+        const { data, error } = await db.storage.from(BUCKET).createSignedUploadUrl(path);
+        if (error) throw error;
+        return json({ path, token: data.token, signedUrl: data.signedUrl });
+      }
+      case "geocode": {
+        const g = await geocode(String(body.q || ""));
+        return json({ result: g });
+      }
+      // ШІ: картка з відповідей/умов (нова або перерахунок)
+      case "ai_card": {
+        const settings = await getSettings();
+        const { data: item } = body.id ? await db.from("wed_items").select("*").eq("id", body.id).single() : { data: null };
+        const raw = [item ? notesText(item.notes) : "", body.text || ""].filter(Boolean).join("\n\n");
+        if (!raw.trim()) return json({ error: "\u041D\u0435\u043C\u0430\u0454 \u0442\u0435\u043A\u0441\u0442\u0443 \u0443\u043C\u043E\u0432/\u0432\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0435\u0439" }, 400);
+        const kind = item?.kind || body.kind || "venue";
+        const txt = await claude(
+          uid,
+          "card",
+          MODEL_SMART,
+          cardSystem(settings),
+          `\u0422\u0438\u043F: ${kind === "venue" ? "\u043B\u043E\u043A\u0430\u0446\u0456\u044F" : "\u043F\u0456\u0434\u0440\u044F\u0434\u043D\u0438\u043A"}
+\u041D\u0430\u0437\u0432\u0430 (\u044F\u043A\u0449\u043E \u0432\u0456\u0434\u043E\u043C\u0430): ${item?.title || body.title || "\u2014"}
+\u041F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u044F: ${item?.url || body.url || "\u2014"}
+
+\u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0456, \u0443\u043C\u043E\u0432\u0438, \u043B\u0438\u0441\u0442\u0443\u0432\u0430\u043D\u043D\u044F:
+${raw}`,
+          4e3,
+          CARD_TOOL
+        );
+        const card = txt;
+        let patch = { card, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+        if (card.estimate?.total != null) patch.price_total = card.estimate.total;
+        if (card.address && !item?.address) patch.address = card.address;
+        if (card.contacts && !item?.contact) patch.contact = card.contacts;
+        if (card.category && !item?.category) patch.category = card.category;
+        if (card.address && !item?.lat) {
+          const g = await geocode(`${card.address}${settings.city && !String(card.address).includes(settings.city) ? ", " + settings.city : ""}`) || await geocode(card.address);
+          if (g) patch = { ...patch, lat: g.lat, lng: g.lng };
+        }
+        if (item) {
+          const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
+          await log(uid, "ai", "wed_items", item.id, `\u043E\u043D\u043E\u0432\u0438\u0432(\u043B\u0430) \u0428\u0406-\u043A\u0430\u0440\u0442\u043A\u0443 \xAB${item.title}\xBB`);
+          return json({ row: data });
+        }
+        return json({ card, patch });
+      }
+      // ШІ: змінити картку промптом
+      case "ai_edit": {
+        const settings = await getSettings();
+        const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
+        const txt = await claude(
+          uid,
+          "edit",
+          MODEL_SMART,
+          cardSystem(settings) + `
+
+\u0422\u043E\u0431\u0456 \u0434\u0430\u0434\u0443\u0442\u044C \u043F\u043E\u0442\u043E\u0447\u043D\u0443 \u043A\u0430\u0440\u0442\u043A\u0443, \u043F\u0435\u0440\u0432\u0438\u043D\u043D\u0456 \u0432\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0456 \u0442\u0430 \u0456\u043D\u0441\u0442\u0440\u0443\u043A\u0446\u0456\u044E. \u041E\u043D\u043E\u0432\u0438 \u043A\u0430\u0440\u0442\u043A\u0443 \u0437\u0433\u0456\u0434\u043D\u043E \u0437 \u0456\u043D\u0441\u0442\u0440\u0443\u043A\u0446\u0456\u0454\u044E (\u043D\u043E\u0432\u0456 \u0444\u0430\u043A\u0442\u0438, \u0437\u043D\u0438\u0436\u043A\u0438, \u0437\u043C\u0456\u043D\u0438 \u043A\u0456\u043B\u044C\u043A\u043E\u0441\u0442\u0456 \u0433\u043E\u0441\u0442\u0435\u0439 \u0442\u043E\u0449\u043E), \u043F\u0435\u0440\u0435\u0440\u0430\u0445\u0443\u0439 estimate. \u041F\u043E\u0432\u0435\u0440\u043D\u0438 \u041F\u041E\u0412\u041D\u0423 \u043E\u043D\u043E\u0432\u043B\u0435\u043D\u0443 \u043A\u0430\u0440\u0442\u043A\u0443.`,
+          `\u041F\u043E\u0442\u043E\u0447\u043D\u0430 \u043A\u0430\u0440\u0442\u043A\u0430:
+${JSON.stringify(item.card || {}, null, 1)}
+
+\u041F\u0435\u0440\u0432\u0438\u043D\u043D\u0456 \u0432\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0456:
+${notesText(item.notes)}
+
+\u0406\u041D\u0421\u0422\u0420\u0423\u041A\u0426\u0406\u042F \u0432\u0456\u0434 ${me.display_name}: ${body.prompt}`,
+          4e3,
+          CARD_TOOL
+        );
+        const card = txt;
+        const notes = [...item.notes || [], { by: uid, by_name: me.display_name, at: (/* @__PURE__ */ new Date()).toISOString(), text: `\u270E ${body.prompt}`, prompt: true }];
+        const patch = { card, notes, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+        if (card.estimate?.total != null) patch.price_total = card.estimate.total;
+        const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
+        await log(uid, "ai", "wed_items", item.id, `\u0437\u043C\u0456\u043D\u0438\u0432(\u043B\u0430) \u043A\u0430\u0440\u0442\u043A\u0443 \xAB${item.title}\xBB \u043F\u0440\u043E\u043C\u043F\u0442\u043E\u043C: ${String(body.prompt).slice(0, 80)}`);
+        return json({ row: data });
+      }
+      // ШІ: рілз/тікток → головна ідея
+      case "ai_reel": {
+        const url = String(body.url || "").trim();
+        const meta = url ? await fetchReelMeta(url) : {};
+        const extra = String(body.text || "").trim();
+        const source = [meta.title && `\u0417\u0430\u0433\u043E\u043B\u043E\u0432\u043E\u043A: ${meta.title}`, meta.author && `\u0410\u0432\u0442\u043E\u0440: ${meta.author}`, meta.description && `\u041E\u043F\u0438\u0441: ${meta.description}`, extra && `\u0412\u0456\u0434 \u043D\u0430\u0441: ${extra}`].filter(Boolean).join("\n");
+        if (!source) return json({ error: "\u041D\u0435 \u0432\u0434\u0430\u043B\u043E\u0441\u044F \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u0438 \u043E\u043F\u0438\u0441 \u0440\u0456\u043B\u0437\u0430 (Instagram \u0447\u0430\u0441\u0442\u043E \u043F\u0440\u0438\u0445\u043E\u0432\u0443\u0454). \u0412\u0441\u0442\u0430\u0432 \u043E\u043F\u0438\u0441 \u0430\u0431\u043E \u043A\u043E\u0440\u043E\u0442\u043A\u043E \u0449\u043E \u0442\u0430\u043C \u0443 \u043F\u043E\u043B\u0456 \xAB\u0429\u043E \u0432 \u0440\u0456\u043B\u0437\u0456\xBB." }, 422);
+        const txt = await claude(
+          uid,
+          "reel",
+          MODEL_FAST,
+          `\u0422\u0438 \u0434\u043E\u043F\u043E\u043C\u0430\u0433\u0430\u0454\u0448 \u0412\u0456\u043A\u0443\u0441\u0456 \u0439 \u041D\u0435\u0441\u0442\u043E\u0440\u0443 \u0437\u0431\u0438\u0440\u0430\u0442\u0438 \u0456\u0434\u0435\u0457 \u0434\u043B\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F \u0437 \u0440\u0456\u043B\u0437\u0456\u0432/\u0442\u0456\u043A\u0442\u043E\u043A\u0456\u0432. \u0417\u0430 \u043E\u043F\u0438\u0441\u043E\u043C \u0432\u0456\u0434\u0435\u043E \u0432\u0438\u0437\u043D\u0430\u0447 \u0433\u043E\u043B\u043E\u0432\u043D\u0443 \u0456\u0434\u0435\u044E. \u041D\u0435 \u0432\u0438\u0433\u0430\u0434\u0443\u0439 \u0442\u043E\u0433\u043E, \u0447\u043E\u0433\u043E \u043D\u0435\u043C\u0430\u0454 \u0432 \u043E\u043F\u0438\u0441\u0456. \u042F\u043A\u0449\u043E \u0437 \u043E\u043F\u0438\u0441\u0443 \u043D\u0435\u043C\u043E\u0436\u043B\u0438\u0432\u043E \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u0442\u0438, \u044F\u043A\u0443 \u0456\u0434\u0435\u044E \u043F\u043E\u043A\u0430\u0437\u0443\u0454 \u0432\u0456\u0434\u0435\u043E (\u043B\u0438\u0448\u0435 \u0445\u0435\u0448\u0442\u0435\u0433\u0438, \u0456\u043C'\u044F \u0430\u0432\u0442\u043E\u0440\u0430, \xAB\u043F\u0435\u0440\u0435\u0433\u043B\u044F\u043D\u044C \u0432\u0456\u0434\u0435\u043E\xBB) \u2014 \u043F\u043E\u0441\u0442\u0430\u0432 ok=false. \u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0430\u0439 \u0443\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u043E\u044E \u0447\u0435\u0440\u0435\u0437 \u0456\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442 save_idea. \u041F\u043E\u043B\u044F:
+{"ok":true,"title":"\u043A\u043E\u0440\u043E\u0442\u043A\u0430 \u043D\u0430\u0437\u0432\u0430 \u0456\u0434\u0435\u0457 (\u0434\u043E 6 \u0441\u043B\u0456\u0432)","idea":"\u0433\u043E\u043B\u043E\u0432\u043D\u0430 \u0456\u0434\u0435\u044F 1-2 \u0440\u0435\u0447\u0435\u043D\u043D\u044F","category":"\u043E\u0434\u043D\u0435 \u0437: \u0414\u0435\u043A\u043E\u0440, \u0424\u043E\u0442\u043E/\u0432\u0456\u0434\u0435\u043E, \u0421\u0443\u043A\u043D\u044F \u0456 \u043E\u0431\u0440\u0430\u0437, \u0426\u0435\u0440\u0435\u043C\u043E\u043D\u0456\u044F, \u0411\u0430\u043D\u043A\u0435\u0442 \u0456 \u043C\u0435\u043D\u044E, \u0420\u043E\u0437\u0432\u0430\u0433\u0438, \u041C\u0443\u0437\u0438\u043A\u0430, \u0422\u043E\u0440\u0442, \u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u044F, \u041F\u043E\u0434\u0430\u0440\u0443\u043D\u043A\u0438 \u0433\u043E\u0441\u0442\u044F\u043C, \u041E\u0440\u0433\u0430\u043D\u0456\u0437\u0430\u0446\u0456\u044F, \u0406\u043D\u0448\u0435","how":"\u044F\u043A \u0437\u0430\u0441\u0442\u043E\u0441\u0443\u0432\u0430\u0442\u0438 \u0443 \u043D\u0430\u0441 (1 \u0440\u0435\u0447\u0435\u043D\u043D\u044F)","tags":["2-4 \u0442\u0435\u0433\u0438"]}`,
+          `\u041F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u044F: ${url || "\u2014"}
+${source}`,
+          800,
+          REEL_TOOL
+        );
+        const r = txt;
+        if (r.ok === false || !r.idea) return json({ error: "\u0417 \u043E\u043F\u0438\u0441\u0443 \u0440\u0456\u043B\u0437\u0430 \u043D\u0435 \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u043B\u043E \u0456\u0434\u0435\u044E. \u041D\u0430\u043F\u0438\u0448\u0438 1-2 \u0440\u0435\u0447\u0435\u043D\u043D\u044F\u043C\u0438, \u0449\u043E \u0442\u0430\u043C \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u043E, \u0443 \u043F\u043E\u043B\u0456 \xAB\u0429\u043E \u0432 \u0440\u0456\u043B\u0437\u0456\xBB." }, 422);
+        const row = {
+          kind: "reel",
+          title: r.title || "\u0406\u0434\u0435\u044F",
+          category: r.category || "\u0406\u043D\u0448\u0435",
+          url,
+          card: { idea: r.idea, how: r.how, thumb: meta.thumb || null, author: meta.author || null, source_text: (meta.description || meta.title || "").slice(0, 600) },
+          tags: r.tags || [],
+          status: "idea",
+          notes: extra ? [{ by: uid, by_name: me.display_name, at: (/* @__PURE__ */ new Date()).toISOString(), text: extra }] : [],
+          created_by: uid,
+          updated_by: uid
+        };
+        const { data, error } = await db.from("wed_items").insert(row).select("*").single();
+        if (error) throw error;
+        await log(uid, "create", "wed_items", data.id, `\u0434\u043E\u0434\u0430\u0432(\u043B\u0430) \u0440\u0456\u043B\u0437 \xAB${data.title}\xBB`);
+        return json({ row: data });
+      }
+      // ШІ: порівняння вибраних карток
+      case "ai_compare": {
+        const settings = await getSettings();
+        const { data: items } = await db.from("wed_items").select("title,category,price_total,address,card,notes,status").in("id", body.ids || []);
+        const txt = await claude(
+          uid,
+          "compare",
+          MODEL_SMART,
+          `\u0422\u0438 \u2014 \u043F\u0440\u0438\u0441\u043A\u0456\u043F\u043B\u0438\u0432\u0438\u0439 \u043F\u043E\u043C\u0456\u0447\u043D\u0438\u043A \u0437 \u043F\u043B\u0430\u043D\u0443\u0432\u0430\u043D\u043D\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F (\u0434\u0430\u0442\u0430 ${settings.wedding_date}, \u0433\u043E\u0441\u0442\u0435\u0439 ~${settings.guests_est}, \u0431\u044E\u0434\u0436\u0435\u0442 ${settings.budget || "\u043D\u0435 \u0437\u0430\u0434\u0430\u043D\u043E"} ${settings.currency}). \u041F\u043E\u0440\u0456\u0432\u043D\u044F\u0439 \u0432\u0430\u0440\u0456\u0430\u043D\u0442\u0438 \u0442\u0456\u043B\u044C\u043A\u0438 \u0437\u0430 \u0444\u0430\u043A\u0442\u0430\u043C\u0438 \u0437 \u043A\u0430\u0440\u0442\u043E\u043A. \u0423\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u043E\u044E, \u043A\u043E\u0440\u043E\u0442\u043A\u043E, \u0431\u0435\u0437 \u0432\u043E\u0434\u0438. \u0424\u043E\u0440\u043C\u0430\u0442 markdown:
+**\u0412\u0438\u0441\u043D\u043E\u0432\u043E\u043A:** \u044F\u043A\u0438\u0439 \u0432\u0430\u0440\u0456\u0430\u043D\u0442 \u0456 \u0447\u043E\u043C\u0443 (1-2 \u0440\u0435\u0447\u0435\u043D\u043D\u044F)
+**\u0426\u0456\u043D\u0430 \u0437\u0430 \u043D\u0430\u0448\u0456 \u0443\u043C\u043E\u0432\u0438:** \u0441\u043F\u0438\u0441\u043E\u043A
+**\u041A\u043B\u044E\u0447\u043E\u0432\u0456 \u0432\u0456\u0434\u043C\u0456\u043D\u043D\u043E\u0441\u0442\u0456:** 3-6 \u043F\u0443\u043D\u043A\u0442\u0456\u0432
+**\u0420\u0438\u0437\u0438\u043A\u0438/\u0449\u043E \u0443\u0442\u043E\u0447\u043D\u0438\u0442\u0438 \u043F\u0435\u0440\u0435\u0434 \u0432\u0438\u0431\u043E\u0440\u043E\u043C:** \u043F\u0443\u043D\u043A\u0442\u0438`,
+          JSON.stringify((items || []).map((i) => ({ ...i, notes: notesText(i.notes).slice(0, 3e3) })), null, 1),
+          1500
+        );
+        return json({ text: txt });
+      }
+      default:
+        return json({ error: "unknown action" }, 400);
+    }
+  } catch (e) {
+    return json({ error: e.message || String(e) }, 500);
+  }
+});

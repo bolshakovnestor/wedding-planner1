@@ -63,7 +63,8 @@ async function log(uid: string, action: string, entity: string, entity_id: strin
 }
 
 // ---------- Claude ----------
-async function claude(uid: string, task: string, model: string, system: string, user: string, maxTokens = 3000) {
+type Tool = { name: string; description: string; input_schema: Record<string, unknown> };
+async function claude(uid: string, task: string, model: string, system: string, user: string, maxTokens = 3000, tool?: Tool): Promise<any> {
   const key = Deno.env.get("ANTHROPIC_API_KEY");
   if (!key) throw new Error("Немає ANTHROPIC_API_KEY у секретах Supabase");
   const start = new Date(); start.setDate(1); start.setHours(0, 0, 0, 0);
@@ -73,7 +74,8 @@ async function claude(uid: string, task: string, model: string, system: string, 
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }] }),
+    body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }],
+      ...(tool ? { tools: [tool], tool_choice: { type: "tool", name: tool.name } } : {}) }),
   });
   const out = await res.json();
   if (!res.ok) throw new Error(`Claude API: ${out?.error?.message || res.status}`);
@@ -83,8 +85,38 @@ async function claude(uid: string, task: string, model: string, system: string, 
     user_id: uid, task, model, input_tokens: u.input_tokens || 0, output_tokens: u.output_tokens || 0,
     cost_usd: ((u.input_tokens || 0) * pi + (u.output_tokens || 0) * po) / 1e6,
   });
+  if (tool) {
+    const tu = (out.content || []).find((c: { type: string }) => c.type === "tool_use");
+    if (!tu) throw new Error("ШІ не повернув картку, спробуй ще раз");
+    if (out.stop_reason === "max_tokens") throw new Error("Відповідь ШІ обрізалась — текст задовгий, спробуй ще раз");
+    return tu.input;
+  }
   return (out.content || []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("");
 }
+const S_ = (d = "") => ({ type: ["string", "null"], description: d });
+const A_ = (d = "") => ({ type: "array", items: { type: "string" }, description: d });
+const CARD_TOOL: Tool = {
+  name: "save_card", description: "Зберегти структуровану картку пропозиції",
+  input_schema: {
+    type: "object",
+    properties: {
+      title: S_("назва"), category: S_("категорія"), summary: S_("2-3 речення — головне про пропозицію"),
+      address: S_("адреса або null"), contacts: S_("контакти або null"), capacity: S_("місткість/обсяг або null"),
+      prices: { type: "array", items: { type: "object", properties: { name: { type: "string" }, amount: { type: ["number", "null"] }, unit: S_(), note: S_() }, required: ["name"] } },
+      estimate: { type: "object", properties: { total: { type: ["number", "null"] }, currency: { type: "string" }, breakdown: A_("кроки розрахунку з числами"), assumptions: A_("припущення") }, required: ["total"] },
+      deposit: S_(), included: A_(), not_included: A_(), conditions: A_(), pros: A_(), cons: A_(), questions: A_(), tags: A_(),
+    },
+    required: ["title", "summary", "prices", "estimate", "included", "not_included", "conditions", "pros", "cons", "questions"],
+  },
+};
+const REEL_TOOL: Tool = {
+  name: "save_idea", description: "Зберегти ідею з рілза",
+  input_schema: {
+    type: "object",
+    properties: { ok: { type: "boolean", description: "false, якщо з опису ідею не зрозуміти" }, title: S_(), idea: S_(), category: S_(), how: S_(), tags: A_() },
+    required: ["ok"],
+  },
+};
 function parseJSON(text: string) {
   const m = text.match(/\{[\s\S]*\}/);
   if (!m) throw new Error("ШІ повернув не JSON");
@@ -114,7 +146,7 @@ function cardSystem(settings: Record<string, unknown>) {
   return `Ти — помічник з планування весілля Вікусі й Нестора (Україна). Дата весілля: ${settings.wedding_date || "не визначено"}, місто: ${settings.city || "—"}, орієнтовно гостей: ${settings.guests_est || "—"}, валюта: ${settings.currency || "UAH"}.
 Твоє завдання — зробити структуровану картку пропозиції лише з наданих фактів. Нічого не вигадуй: якщо даних немає — null або порожній масив, а відсутнє винеси в "questions".
 Кошторис "estimate.total" рахуй для заявленої кількості гостей і дати, лише з цін у тексті; кожен крок розрахунку — у breakdown з числами; усе неочевидне — в assumptions. Якщо ціни невідомі — total = null.
-Відповідай українською. Поверни ЛИШЕ JSON за схемою:
+Відповідай українською. Заповни картку через інструмент save_card за такою структурою:
 ${CARD_SCHEMA}`;
 }
 
@@ -284,8 +316,8 @@ Deno.serve(async (req) => {
         if (!raw.trim()) return json({ error: "Немає тексту умов/відповідей" }, 400);
         const kind = item?.kind || body.kind || "venue";
         const txt = await claude(uid, "card", MODEL_SMART, cardSystem(settings),
-          `Тип: ${kind === "venue" ? "локація" : "підрядник"}\nНазва (якщо відома): ${item?.title || body.title || "—"}\nПосилання: ${item?.url || body.url || "—"}\n\nВідповіді, умови, листування:\n${raw}`);
-        const card = parseJSON(txt);
+          `Тип: ${kind === "venue" ? "локація" : "підрядник"}\nНазва (якщо відома): ${item?.title || body.title || "—"}\nПосилання: ${item?.url || body.url || "—"}\n\nВідповіді, умови, листування:\n${raw}`, 4000, CARD_TOOL);
+        const card = txt;
         let patch: Record<string, unknown> = { card, updated_by: uid, updated_at: new Date().toISOString() };
         if (card.estimate?.total != null) patch.price_total = card.estimate.total;
         if (card.address && !item?.address) patch.address = card.address;
@@ -308,8 +340,8 @@ Deno.serve(async (req) => {
         const settings = await getSettings();
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
         const txt = await claude(uid, "edit", MODEL_SMART, cardSystem(settings) + `\n\nТобі дадуть поточну картку, первинні відповіді та інструкцію. Онови картку згідно з інструкцією (нові факти, знижки, зміни кількості гостей тощо), перерахуй estimate. Поверни ПОВНУ оновлену картку.`,
-          `Поточна картка:\n${JSON.stringify(item.card || {}, null, 1)}\n\nПервинні відповіді:\n${notesText(item.notes)}\n\nІНСТРУКЦІЯ від ${me.display_name}: ${body.prompt}`);
-        const card = parseJSON(txt);
+          `Поточна картка:\n${JSON.stringify(item.card || {}, null, 1)}\n\nПервинні відповіді:\n${notesText(item.notes)}\n\nІНСТРУКЦІЯ від ${me.display_name}: ${body.prompt}`, 4000, CARD_TOOL);
+        const card = txt;
         const notes = [...(item.notes || []), { by: uid, by_name: me.display_name, at: new Date().toISOString(), text: `✎ ${body.prompt}`, prompt: true }];
         const patch: Record<string, unknown> = { card, notes, updated_by: uid, updated_at: new Date().toISOString() };
         if (card.estimate?.total != null) patch.price_total = card.estimate.total;
@@ -326,10 +358,10 @@ Deno.serve(async (req) => {
         const source = [meta.title && `Заголовок: ${meta.title}`, meta.author && `Автор: ${meta.author}`, meta.description && `Опис: ${meta.description}`, extra && `Від нас: ${extra}`].filter(Boolean).join("\n");
         if (!source) return json({ error: "Не вдалося прочитати опис рілза (Instagram часто приховує). Встав опис або коротко що там у полі «Що в рілзі»." }, 422);
         const txt = await claude(uid, "reel", MODEL_FAST,
-          `Ти допомагаєш Вікусі й Нестору збирати ідеї для весілля з рілзів/тіктоків. За описом відео визнач головну ідею. Не вигадуй того, чого немає в описі. Якщо з опису неможливо зрозуміти, яку ідею показує відео (лише хештеги, ім'я автора, «переглянь відео») — поверни {"ok":false}. Відповідай українською. Поверни ЛИШЕ JSON:
+          `Ти допомагаєш Вікусі й Нестору збирати ідеї для весілля з рілзів/тіктоків. За описом відео визнач головну ідею. Не вигадуй того, чого немає в описі. Якщо з опису неможливо зрозуміти, яку ідею показує відео (лише хештеги, ім'я автора, «переглянь відео») — постав ok=false. Відповідай українською через інструмент save_idea. Поля:
 {"ok":true,"title":"коротка назва ідеї (до 6 слів)","idea":"головна ідея 1-2 речення","category":"одне з: Декор, Фото/відео, Сукня і образ, Церемонія, Банкет і меню, Розваги, Музика, Торт, Запрошення, Подарунки гостям, Організація, Інше","how":"як застосувати у нас (1 речення)","tags":["2-4 теги"]}`,
-          `Посилання: ${url || "—"}\n${source}`, 600);
-        const r = parseJSON(txt);
+          `Посилання: ${url || "—"}\n${source}`, 800, REEL_TOOL);
+        const r = txt;
         if (r.ok === false || !r.idea) return json({ error: "З опису рілза не зрозуміло ідею. Напиши 1-2 реченнями, що там показано, у полі «Що в рілзі»." }, 422);
         const row = {
           kind: "reel", title: r.title || "Ідея", category: r.category || "Інше", url,
