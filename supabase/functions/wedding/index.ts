@@ -149,7 +149,7 @@ function cardSystem(settings: Record<string, unknown>) {
   return `Ти — помічник з планування весілля Вікусі й Нестора (Україна). Дата весілля: ${settings.wedding_date || "не визначено"}, місто: ${settings.city || "—"}, орієнтовно гостей: ${settings.guests_est || "—"}, валюта: ${settings.currency || "UAH"}.
 Твоє завдання — зробити структуровану картку пропозиції лише з наданих фактів. Нічого не вигадуй: якщо даних немає — null або порожній масив, а відсутнє винеси в "questions".
 Кошторис "estimate.total" рахуй для заявленої кількості гостей і дати, лише з цін у тексті; кожен крок розрахунку — у breakdown з числами; усе неочевидне — в assumptions. Якщо ціни невідомі — total = null.
-Відповідай українською. Заповни картку через інструмент save_card за такою структурою:
+Пиши стисло: кожен пункт списку — до 15 слів, у кожному списку не більше 7 пунктів, breakdown — до 8 рядків. Відповідай українською. Заповни картку через інструмент save_card за такою структурою:
 ${CARD_SCHEMA}`;
 }
 
@@ -390,7 +390,7 @@ Deno.serve(async (req) => {
         if (!raw.trim()) return json({ error: "Немає тексту умов/відповідей" }, 400);
         const kind = item?.kind || body.kind || "venue";
         const txt = await claude(uid, "card", MODEL_SMART, cardSystem(settings),
-          `Тип: ${kind === "venue" ? "локація" : "підрядник"}\nНазва (якщо відома): ${item?.title || body.title || "—"}\nПосилання: ${item?.url || body.url || "—"}\n\nВідповіді, умови, листування:\n${raw}`, 4000, CARD_TOOL);
+          `Тип: ${kind === "venue" ? "локація" : "підрядник"}\nНазва (якщо відома): ${item?.title || body.title || "—"}\nПосилання: ${item?.url || body.url || "—"}\n\nВідповіді, умови, листування:\n${raw}`, 16000, CARD_TOOL);
         const card = txt;
         let patch: Record<string, unknown> = { card, updated_by: uid, updated_at: new Date().toISOString() };
         if (card.estimate?.total != null) patch.price_total = card.estimate.total;
@@ -431,7 +431,7 @@ Deno.serve(async (req) => {
         const settings = await getSettings();
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
         const txt = await claude(uid, "edit", MODEL_SMART, cardSystem(settings) + `\n\nТобі дадуть поточну картку, первинні відповіді та інструкцію. Онови картку згідно з інструкцією (нові факти, знижки, зміни кількості гостей тощо), перерахуй estimate. Поверни ПОВНУ оновлену картку.`,
-          `Поточна картка:\n${JSON.stringify(item.card || {}, null, 1)}\n\nПервинні відповіді:\n${notesText(item.notes)}\n\nІНСТРУКЦІЯ від ${me.display_name}: ${body.prompt}`, 4000, CARD_TOOL);
+          `Поточна картка:\n${JSON.stringify(item.card || {}, null, 1)}\n\nПервинні відповіді:\n${notesText(item.notes)}\n\nІНСТРУКЦІЯ від ${me.display_name}: ${body.prompt}`, 16000, CARD_TOOL);
         const card = txt;
         const notes = [...(item.notes || []), { by: uid, by_name: me.display_name, at: new Date().toISOString(), text: `✎ ${body.prompt}`, prompt: true }];
         const patch: Record<string, unknown> = { card, notes, updated_by: uid, updated_at: new Date().toISOString() };
