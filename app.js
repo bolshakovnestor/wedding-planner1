@@ -72,6 +72,29 @@ async function reload(quiet) {
 }
 const save = (table, row, id) => api("save", { table, row, id });
 
+
+// ---------- геокодування в браузері (сервери Supabase блокує Nominatim/Photon) ----------
+async function nomi(q) {
+  try { const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=ua&accept-language=uk&q=${encodeURIComponent(q)}`); const j = await r.json(); return j[0] ? { lat: +j[0].lat, lng: +j[0].lon } : null; } catch (_) { return null; }
+}
+async function photonQ(q) {
+  try { const r = await fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(q)}`); const f = (await r.json()).features?.[0]; return f ? { lat: f.geometry.coordinates[1], lng: f.geometry.coordinates[0] } : null; } catch (_) { return null; }
+}
+async function geocodeSmart(addr) {
+  const clean = addr.replace(/\b\d{5}\b/g, "").replace(/[ʼ’`]/g, "'").replace(/\s+,/g, ",").replace(/,\s*,/g, ",").replace(/,\s*$/, "").trim();
+  const parts = clean.split(",").map((x) => x.trim()).filter(Boolean);
+  const isSet = (x) => /^(с\.|смт|м\.|село|місто|сел\.)\s*/i.test(x);
+  const settlement = parts.find(isSet), oblast = parts.find((x) => /област/i.test(x));
+  const street = parts.find((x) => /^(вул|вулиця|просп|пров|пл\.|бульв)/i.test(x));
+  const num = parts.find((x) => /^\d+[а-яa-z/-]*\d*$/i.test(x));
+  const strip = (x) => (x || "").replace(/^(с\.|смт|м\.|село|місто|сел\.)\s*/i, "");
+  const tries = [clean, [street && street.replace(/^(вул\.?|вулиця)\s*/i, "") + (num ? " " + num : ""), strip(settlement) || S.settings.city].filter(Boolean).join(", ")];
+  for (const q of tries) { const g = await nomi(q) || await photonQ(q); if (g) return { ...g, approx: false }; }
+  const town = strip(settlement) || (!street ? parts[0] : null);
+  if (town) { const g = await nomi([town, oblast].filter(Boolean).join(", ")) || await nomi(town) || await photonQ(town); if (g) return { ...g, approx: true }; }
+  return null;
+}
+
 // ---------- вхід ----------
 function logout() { localStorage.removeItem("wed_token"); S.token = null; renderLogin(); }
 function renderLogin() {
@@ -399,7 +422,7 @@ function sheetNewOffer(kind) {
       notes: text ? [{ by: S.me.id, by_name: S.me.display_name, at: new Date().toISOString(), text }] : [] };
     await run(async () => {
       const r = await save("wed_items", row);
-      if (row.address) { const g = await api("geocode", { q: geoQ(row.address) }).catch(() => null); if (g?.result) await save("wed_items", { title, lat: g.result.lat, lng: g.result.lng }, r.row.id); }
+      if (row.address) { const g = await geocodeSmart(geoQ(row.address)); if (g) await save("wed_items", { kind, title, lat: g.lat, lng: g.lng }, r.row.id); }
       sh.close();
       if (text && $("#n-ai").checked) {
         busy(false); busy(true, "ШІ складає картку… ~20 с");
@@ -414,8 +437,14 @@ function sheetNewOffer(kind) {
 async function locateItem(id, quiet) {
   const d = await api("load").catch(() => null); const it = d?.items.find((x) => x.id === id);
   if (it && it.lat) return;
+  if (it && it.address) { const g = await geocodeSmart(it.address); if (g && !g.approx) { await save("wed_items", { kind: it.kind, title: it.title, lat: g.lat, lng: g.lng }, id); toast("📍 Точку на карті поставлено за адресою"); return; } }
   busy(false); busy(true, "ШІ шукає адресу в Instagram і Google… ~30 с");
-  try { const r = await api("ai_locate", { id }); toast(r.located ? `📍 ${r.approx ? "Приблизно (центр населеного пункту) — уточни точку в «Редагувати»" : "Знайдено"}: ${r.address}` : `Адреса: ${r.address || "—"}, але точку на карті не визначено — постав вручну`); }
+  try {
+    const r = await api("ai_locate", { id });
+    let ok = r.located, approx = r.approx;
+    if ((!ok || approx) && r.address) { const g = await geocodeSmart(r.address); if (g && (!ok || !g.approx)) { await save("wed_items", { kind: r.row.kind, title: r.row.title, lat: g.lat, lng: g.lng }, id); ok = true; approx = g.approx; } }
+    toast(ok ? `📍 ${approx ? "Приблизно (центр населеного пункту) — уточни точку в «Редагувати»" : "Знайдено"}: ${r.address}` : `Адреса: ${r.address || "—"}, але точку не визначено — постав вручну в «Редагувати»`);
+  }
   catch (e) { if (!quiet) toast(e.message); else toast("Адресу автоматично не знайдено — додай у «Редагувати»"); }
   finally { busy(false); }
 }
@@ -504,6 +533,7 @@ function sheetEdit(i) {
     <label class="f">Назва</label><input class="in" id="e-title" value="${esc(i.title)}">
     <label class="f">Категорія</label>${sel("e-cat", [...new Set(["", ...cats, i.category || ""])], i.category || "")}
     <label class="f">Адреса</label><div class="row"><input class="in grow" id="e-addr" value="${esc(i.address || "")}"><button class="btn ghost sm" id="e-geo">📍 Знайти</button></div>
+    <button class="btn soft sm" id="e-ai-loc" style="margin-top:6px">🔎 ШІ: знайти адресу в Instagram / Google</button>
     <div class="small muted" id="e-geo-r">${i.lat ? `Точка: ${(+i.lat).toFixed(5)}, ${(+i.lng).toFixed(5)}` : "Точки на карті немає"}</div>
     <div class="minimap" id="e-map" style="margin-top:8px"></div><p class="tiny muted">Можна тицьнути на карту, щоб поставити точку вручну.</p>
     <label class="f">Головне посилання</label><input class="in" id="e-url" value="${esc(i.url || "")}">
@@ -522,8 +552,16 @@ function sheetEdit(i) {
   setTimeout(() => m.invalidateSize(), 80);
   $("#e-geo").onclick = async () => {
     const a = $("#e-addr").value.trim(); if (!a) return;
-    const r = await run(() => api("geocode", { q: geoQ(a) }), "Шукаю адресу…");
-    if (r.result) { setPt(r.result.lat, r.result.lng); m.setView([r.result.lat, r.result.lng], 15); } else toast("Не знайшов — постав точку вручну на карті");
+    const g = await run(() => geocodeSmart(geoQ(a)), "Шукаю адресу…");
+    if (g) { setPt(g.lat, g.lng); m.setView([g.lat, g.lng], g.approx ? 13 : 16); toast(g.approx ? "Знайшов лише населений пункт — уточни точку тапом по карті" : "Знайдено"); } else toast("Не знайшов — постав точку вручну на карті");
+  };
+  $("#e-ai-loc").onclick = async () => {
+    await save("wed_items", { kind: i.kind, title: $("#e-title").value.trim() || i.title, url: $("#e-url").value.trim() || null }, i.id).catch(() => {});
+    busy(true, "ШІ шукає адресу… ~30 с");
+    try { const r = await api("ai_locate", { id: i.id }); $("#e-addr").value = r.address || ""; let g = r.located ? { lat: r.row.lat, lng: r.row.lng } : null;
+      if (!g || r.approx) g = await geocodeSmart(r.address) || g;
+      if (g) { setPt(g.lat, g.lng); m.setView([g.lat, g.lng], 15); } toast(`Знайдено: ${r.address}${g ? "" : " — точку постав тапом"}`); }
+    catch (e) { toast(e.message); } finally { busy(false); }
   };
   $("#e-save").onclick = async () => {
     const row = { kind: i.kind, title: $("#e-title").value.trim() || i.title, category: $("#e-cat").value || null, address: $("#e-addr").value.trim() || null, lat, lng,
