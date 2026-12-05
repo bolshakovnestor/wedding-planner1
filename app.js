@@ -406,9 +406,18 @@ function sheetNewOffer(kind) {
         try { await api("ai_card", { id: r.row.id }); }
         catch (e) { toast("Локацію збережено, але картку ШІ не зроблено: " + e.message + ". Натисни «↻ ШІ» в картці."); }
       }
+      await locateItem(r.row.id, true);
       await reload(); openItem(r.row.id);
     }, "Зберігаю…");
   };
+}
+async function locateItem(id, quiet) {
+  const d = await api("load").catch(() => null); const it = d?.items.find((x) => x.id === id);
+  if (it && it.lat) return;
+  busy(false); busy(true, "ШІ шукає адресу в Instagram і Google… ~30 с");
+  try { const r = await api("ai_locate", { id }); toast(r.located ? `📍 Знайдено: ${r.address}` : `Адреса: ${r.address || "—"}, але точку на карті не визначено — постав вручну`); }
+  catch (e) { if (!quiet) toast(e.message); else toast("Адресу автоматично не знайдено — додай у «Редагувати»"); }
+  finally { busy(false); }
 }
 const geoQ = (a) => S.settings.city && !a.toLowerCase().includes(S.settings.city.toLowerCase()) ? `${a}, ${S.settings.city}` : a;
 
@@ -446,7 +455,7 @@ function openItem(id) {
       ${i.contact ? `<dt>Контакт</dt><dd>${esc(i.contact)}</dd>` : ""}
       ${links.length ? `<dt>Сторінки</dt><dd>${links.map((l) => `<a href="${esc(l)}" target="_blank" rel="noopener">${esc(l.replace(/^https?:\/\/(www\.)?/, "").slice(0, 40))}</a>`).join("<br>")}</dd>` : ""}
     </dl>
-    ${i.lat ? `<div class="minimap" id="mm"></div>` : isOffer ? `<p class="small muted">На карті немає — додай адресу в «Редагувати».</p>` : ""}
+    ${i.lat ? `<div class="minimap" id="mm"></div>` : isOffer ? `<button class="btn soft block" id="i-loc" style="margin:6px 0">📍 Знайти адресу через ШІ (Instagram, Google)</button>` : ""}
     ${i.kind === "reel" ? `<div class="ai"><h4>Головна ідея</h4>${esc(c.idea || "—")}${c.how ? `<h4>Як застосувати</h4>${esc(c.how)}` : ""}${c.source_text ? `<h4>Опис з рілза</h4><div class="small muted">${esc(c.source_text)}</div>` : ""}</div>` : ""}
     ${isOffer ? (i.card ? `<div class="sec-title"><h3>Картка ШІ</h3></div>${renderAICard(c, i.currency)}` : `<div class="note">Картки ще немає. Додай відповідь/умови нижче і натисни «Додати й оновити картку».</div>`) : ""}
     ${isOffer ? `<div class="sec-title"><h3>Змінити картку промптом</h3></div>
@@ -485,6 +494,7 @@ function openItem(id) {
     await run(() => api("ai_edit", { id: i.id, prompt: p }), "ШІ оновлює картку…"); refresh();
   });
   $("#i-edit", el).onclick = () => { sh.close(); sheetEdit(i); };
+  $("#i-loc", el) && ($("#i-loc", el).onclick = async () => { await locateItem(i.id); refresh(); });
   $("#i-del", el).onclick = async () => { if (!confirm(`Видалити «${i.title}»?`)) return; await run(() => api("delete", { table: "wed_items", id: i.id })); sh.close(); reload(); toast("Видалено"); };
 }
 

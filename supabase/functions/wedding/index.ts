@@ -199,6 +199,51 @@ async function geocode(q: string) {
   return j[0] ? { lat: +j[0].lat, lng: +j[0].lon, display: j[0].display_name } : null;
 }
 
+
+// ---------- пошук локації в інтернеті (Instagram/Google/сайти) ----------
+const LOC_TOOL: Tool = {
+  name: "save_location", description: "Зберегти знайдене розташування закладу",
+  input_schema: {
+    type: "object",
+    properties: {
+      found: { type: "boolean" }, name: S_("назва закладу"), address: S_("повна адреса: вулиця, номер, населений пункт, область"),
+      lat: { type: ["number", "null"] }, lng: { type: ["number", "null"] },
+      source: S_("звідки взято адресу (URL)"), note: S_("коротко: наскільки впевнений, що це саме цей заклад"),
+    },
+    required: ["found"],
+  },
+};
+async function locate(uid: string, item: any, settings: any) {
+  const key = Deno.env.get("ANTHROPIC_API_KEY")!;
+  const handle = String(item.url || "").match(/instagram\.com\/([A-Za-z0-9_.]+)/i)?.[1];
+  let ig = "";
+  if (item.url) { const m = await fetchReelMeta(item.url); ig = [m.title, m.description].filter(Boolean).join(" | "); }
+  const ctx = [`Назва: ${item.title}`, item.category && `Тип: ${item.category}`, item.url && `Посилання: ${item.url}`, handle && `Instagram: @${handle}`,
+    ig && `Опис профілю: ${ig}`, item.contact && `Контакт: ${item.contact}`, `Місто/регіон весілля: ${settings.city || "Івано-Франківськ"}`,
+    `Листування з закладом (може містити адресу):\n${notesText(item.notes).slice(0, 3000)}`].filter(Boolean).join("\n");
+  const system = `Ти знаходиш точне розташування весільного закладу чи підрядника в Україні. Пошукай в інтернеті (Instagram-профіль, Google Maps, сайт, Facebook, каталоги) за назвою, ніком в Instagram і містом. Перевір, що знайдене — саме цей заклад (назва/нік збігаються). Не вигадуй: якщо не знайшов адресу, found=false. Координати давай лише якщо вони прямо є в джерелі (наприклад, у посиланні Google Maps). Наприкінці обов'язково виклич save_location рівно один раз.`;
+  const tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }, LOC_TOOL];
+  const messages: any[] = [{ role: "user", content: ctx }];
+  let out: any = null, searches = 0;
+  for (let step = 0; step < 4; step++) {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST", headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: MODEL_SMART, max_tokens: 2500, system, tools, messages }),
+    });
+    out = await res.json();
+    if (!res.ok) throw new Error(`Claude API: ${out?.error?.message || res.status}`);
+    const u = out.usage || {}; searches += u.server_tool_use?.web_search_requests || 0;
+    const [pi, po] = PRICES[MODEL_SMART];
+    await db.from("wed_ai_usage").insert({ user_id: uid, task: "locate", model: MODEL_SMART, input_tokens: u.input_tokens || 0, output_tokens: u.output_tokens || 0,
+      cost_usd: ((u.input_tokens || 0) * pi + (u.output_tokens || 0) * po) / 1e6 + (u.server_tool_use?.web_search_requests || 0) * 0.01 });
+    const tu = (out.content || []).find((c: any) => c.type === "tool_use" && c.name === "save_location");
+    if (tu) return { ...tu.input, searches };
+    if (out.stop_reason === "pause_turn") { messages.push({ role: "assistant", content: out.content }); continue; }
+    messages.push({ role: "assistant", content: out.content }, { role: "user", content: "Виклич save_location з тим, що знайшов (або found=false)." });
+  }
+  return { found: false, searches };
+}
+
 // ---------- обробник ----------
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -339,6 +384,23 @@ Deno.serve(async (req) => {
       }
 
       // ШІ: змінити картку промптом
+      case "ai_locate": {
+        const settings = await getSettings();
+        const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
+        const r = await locate(uid, item, settings);
+        if (!r.found || !(r.address || (r.lat && r.lng))) return json({ error: "Не знайшов адресу в інтернеті. Впиши її вручну в «Редагувати» або постав точку на карті." }, 404);
+        let pt = r.address ? (await geocode(r.address) || await geocode(String(r.address).split(",").slice(-3).join(","))) : null;
+        const inUA = (a: number, b: number) => a > 44 && a < 53 && b > 22 && b < 41;
+        if (!pt && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, display: "" };
+        const patch: Record<string, unknown> = { address: r.address || item.address, updated_by: uid, updated_at: new Date().toISOString() };
+        if (pt) { patch.lat = pt.lat; patch.lng = pt.lng; }
+        const links = [...(item.links || [])]; if (r.source && !links.includes(r.source) && r.source !== item.url) links.push(r.source);
+        patch.links = links;
+        const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
+        await log(uid, "ai", "wed_items", item.id, `ШІ знайшов адресу «${item.title}»: ${r.address || "координати"}`);
+        return json({ row: data, located: !!pt, address: r.address, note: r.note, source: r.source });
+      }
+
       case "ai_edit": {
         const settings = await getSettings();
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();

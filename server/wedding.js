@@ -207,6 +207,75 @@ async function geocode(q) {
   const j = await r.json();
   return j[0] ? { lat: +j[0].lat, lng: +j[0].lon, display: j[0].display_name } : null;
 }
+var LOC_TOOL = {
+  name: "save_location",
+  description: "\u0417\u0431\u0435\u0440\u0435\u0433\u0442\u0438 \u0437\u043D\u0430\u0439\u0434\u0435\u043D\u0435 \u0440\u043E\u0437\u0442\u0430\u0448\u0443\u0432\u0430\u043D\u043D\u044F \u0437\u0430\u043A\u043B\u0430\u0434\u0443",
+  input_schema: {
+    type: "object",
+    properties: {
+      found: { type: "boolean" },
+      name: S_("\u043D\u0430\u0437\u0432\u0430 \u0437\u0430\u043A\u043B\u0430\u0434\u0443"),
+      address: S_("\u043F\u043E\u0432\u043D\u0430 \u0430\u0434\u0440\u0435\u0441\u0430: \u0432\u0443\u043B\u0438\u0446\u044F, \u043D\u043E\u043C\u0435\u0440, \u043D\u0430\u0441\u0435\u043B\u0435\u043D\u0438\u0439 \u043F\u0443\u043D\u043A\u0442, \u043E\u0431\u043B\u0430\u0441\u0442\u044C"),
+      lat: { type: ["number", "null"] },
+      lng: { type: ["number", "null"] },
+      source: S_("\u0437\u0432\u0456\u0434\u043A\u0438 \u0432\u0437\u044F\u0442\u043E \u0430\u0434\u0440\u0435\u0441\u0443 (URL)"),
+      note: S_("\u043A\u043E\u0440\u043E\u0442\u043A\u043E: \u043D\u0430\u0441\u043A\u0456\u043B\u044C\u043A\u0438 \u0432\u043F\u0435\u0432\u043D\u0435\u043D\u0438\u0439, \u0449\u043E \u0446\u0435 \u0441\u0430\u043C\u0435 \u0446\u0435\u0439 \u0437\u0430\u043A\u043B\u0430\u0434")
+    },
+    required: ["found"]
+  }
+};
+async function locate(uid, item, settings) {
+  const key = Deno.env.get("ANTHROPIC_API_KEY");
+  const handle = String(item.url || "").match(/instagram\.com\/([A-Za-z0-9_.]+)/i)?.[1];
+  let ig = "";
+  if (item.url) {
+    const m = await fetchReelMeta(item.url);
+    ig = [m.title, m.description].filter(Boolean).join(" | ");
+  }
+  const ctx = [
+    `\u041D\u0430\u0437\u0432\u0430: ${item.title}`,
+    item.category && `\u0422\u0438\u043F: ${item.category}`,
+    item.url && `\u041F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u044F: ${item.url}`,
+    handle && `Instagram: @${handle}`,
+    ig && `\u041E\u043F\u0438\u0441 \u043F\u0440\u043E\u0444\u0456\u043B\u044E: ${ig}`,
+    item.contact && `\u041A\u043E\u043D\u0442\u0430\u043A\u0442: ${item.contact}`,
+    `\u041C\u0456\u0441\u0442\u043E/\u0440\u0435\u0433\u0456\u043E\u043D \u0432\u0435\u0441\u0456\u043B\u043B\u044F: ${settings.city || "\u0406\u0432\u0430\u043D\u043E-\u0424\u0440\u0430\u043D\u043A\u0456\u0432\u0441\u044C\u043A"}`,
+    `\u041B\u0438\u0441\u0442\u0443\u0432\u0430\u043D\u043D\u044F \u0437 \u0437\u0430\u043A\u043B\u0430\u0434\u043E\u043C (\u043C\u043E\u0436\u0435 \u043C\u0456\u0441\u0442\u0438\u0442\u0438 \u0430\u0434\u0440\u0435\u0441\u0443):
+${notesText(item.notes).slice(0, 3e3)}`
+  ].filter(Boolean).join("\n");
+  const system = `\u0422\u0438 \u0437\u043D\u0430\u0445\u043E\u0434\u0438\u0448 \u0442\u043E\u0447\u043D\u0435 \u0440\u043E\u0437\u0442\u0430\u0448\u0443\u0432\u0430\u043D\u043D\u044F \u0432\u0435\u0441\u0456\u043B\u044C\u043D\u043E\u0433\u043E \u0437\u0430\u043A\u043B\u0430\u0434\u0443 \u0447\u0438 \u043F\u0456\u0434\u0440\u044F\u0434\u043D\u0438\u043A\u0430 \u0432 \u0423\u043A\u0440\u0430\u0457\u043D\u0456. \u041F\u043E\u0448\u0443\u043A\u0430\u0439 \u0432 \u0456\u043D\u0442\u0435\u0440\u043D\u0435\u0442\u0456 (Instagram-\u043F\u0440\u043E\u0444\u0456\u043B\u044C, Google Maps, \u0441\u0430\u0439\u0442, Facebook, \u043A\u0430\u0442\u0430\u043B\u043E\u0433\u0438) \u0437\u0430 \u043D\u0430\u0437\u0432\u043E\u044E, \u043D\u0456\u043A\u043E\u043C \u0432 Instagram \u0456 \u043C\u0456\u0441\u0442\u043E\u043C. \u041F\u0435\u0440\u0435\u0432\u0456\u0440, \u0449\u043E \u0437\u043D\u0430\u0439\u0434\u0435\u043D\u0435 \u2014 \u0441\u0430\u043C\u0435 \u0446\u0435\u0439 \u0437\u0430\u043A\u043B\u0430\u0434 (\u043D\u0430\u0437\u0432\u0430/\u043D\u0456\u043A \u0437\u0431\u0456\u0433\u0430\u044E\u0442\u044C\u0441\u044F). \u041D\u0435 \u0432\u0438\u0433\u0430\u0434\u0443\u0439: \u044F\u043A\u0449\u043E \u043D\u0435 \u0437\u043D\u0430\u0439\u0448\u043E\u0432 \u0430\u0434\u0440\u0435\u0441\u0443, found=false. \u041A\u043E\u043E\u0440\u0434\u0438\u043D\u0430\u0442\u0438 \u0434\u0430\u0432\u0430\u0439 \u043B\u0438\u0448\u0435 \u044F\u043A\u0449\u043E \u0432\u043E\u043D\u0438 \u043F\u0440\u044F\u043C\u043E \u0454 \u0432 \u0434\u0436\u0435\u0440\u0435\u043B\u0456 (\u043D\u0430\u043F\u0440\u0438\u043A\u043B\u0430\u0434, \u0443 \u043F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u0456 Google Maps). \u041D\u0430\u043F\u0440\u0438\u043A\u0456\u043D\u0446\u0456 \u043E\u0431\u043E\u0432'\u044F\u0437\u043A\u043E\u0432\u043E \u0432\u0438\u043A\u043B\u0438\u0447 save_location \u0440\u0456\u0432\u043D\u043E \u043E\u0434\u0438\u043D \u0440\u0430\u0437.`;
+  const tools = [{ type: "web_search_20250305", name: "web_search", max_uses: 5 }, LOC_TOOL];
+  const messages = [{ role: "user", content: ctx }];
+  let out = null, searches = 0;
+  for (let step = 0; step < 4; step++) {
+    const res = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: MODEL_SMART, max_tokens: 2500, system, tools, messages })
+    });
+    out = await res.json();
+    if (!res.ok) throw new Error(`Claude API: ${out?.error?.message || res.status}`);
+    const u = out.usage || {};
+    searches += u.server_tool_use?.web_search_requests || 0;
+    const [pi, po] = PRICES[MODEL_SMART];
+    await db.from("wed_ai_usage").insert({
+      user_id: uid,
+      task: "locate",
+      model: MODEL_SMART,
+      input_tokens: u.input_tokens || 0,
+      output_tokens: u.output_tokens || 0,
+      cost_usd: ((u.input_tokens || 0) * pi + (u.output_tokens || 0) * po) / 1e6 + (u.server_tool_use?.web_search_requests || 0) * 0.01
+    });
+    const tu = (out.content || []).find((c) => c.type === "tool_use" && c.name === "save_location");
+    if (tu) return { ...tu.input, searches };
+    if (out.stop_reason === "pause_turn") {
+      messages.push({ role: "assistant", content: out.content });
+      continue;
+    }
+    messages.push({ role: "assistant", content: out.content }, { role: "user", content: "\u0412\u0438\u043A\u043B\u0438\u0447 save_location \u0437 \u0442\u0438\u043C, \u0449\u043E \u0437\u043D\u0430\u0439\u0448\u043E\u0432 (\u0430\u0431\u043E found=false)." });
+  }
+  return { found: false, searches };
+}
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   let body = {};
@@ -353,6 +422,26 @@ ${raw}`,
         return json({ card, patch });
       }
       // ШІ: змінити картку промптом
+      case "ai_locate": {
+        const settings = await getSettings();
+        const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
+        const r = await locate(uid, item, settings);
+        if (!r.found || !(r.address || r.lat && r.lng)) return json({ error: "\u041D\u0435 \u0437\u043D\u0430\u0439\u0448\u043E\u0432 \u0430\u0434\u0440\u0435\u0441\u0443 \u0432 \u0456\u043D\u0442\u0435\u0440\u043D\u0435\u0442\u0456. \u0412\u043F\u0438\u0448\u0438 \u0457\u0457 \u0432\u0440\u0443\u0447\u043D\u0443 \u0432 \xAB\u0420\u0435\u0434\u0430\u0433\u0443\u0432\u0430\u0442\u0438\xBB \u0430\u0431\u043E \u043F\u043E\u0441\u0442\u0430\u0432 \u0442\u043E\u0447\u043A\u0443 \u043D\u0430 \u043A\u0430\u0440\u0442\u0456." }, 404);
+        let pt = r.address ? await geocode(r.address) || await geocode(String(r.address).split(",").slice(-3).join(",")) : null;
+        const inUA = (a, b) => a > 44 && a < 53 && b > 22 && b < 41;
+        if (!pt && r.lat && r.lng && inUA(r.lat, r.lng)) pt = { lat: r.lat, lng: r.lng, display: "" };
+        const patch = { address: r.address || item.address, updated_by: uid, updated_at: (/* @__PURE__ */ new Date()).toISOString() };
+        if (pt) {
+          patch.lat = pt.lat;
+          patch.lng = pt.lng;
+        }
+        const links = [...item.links || []];
+        if (r.source && !links.includes(r.source) && r.source !== item.url) links.push(r.source);
+        patch.links = links;
+        const { data } = await db.from("wed_items").update(patch).eq("id", item.id).select("*").single();
+        await log(uid, "ai", "wed_items", item.id, `\u0428\u0406 \u0437\u043D\u0430\u0439\u0448\u043E\u0432 \u0430\u0434\u0440\u0435\u0441\u0443 \xAB${item.title}\xBB: ${r.address || "\u043A\u043E\u043E\u0440\u0434\u0438\u043D\u0430\u0442\u0438"}`);
+        return json({ row: data, located: !!pt, address: r.address, note: r.note, source: r.source });
+      }
       case "ai_edit": {
         const settings = await getSettings();
         const { data: item } = await db.from("wed_items").select("*").eq("id", body.id).single();
