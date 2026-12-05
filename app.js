@@ -82,10 +82,11 @@ function renderLogin() {
       <button data-u="вікуся" class="${who === "вікуся" ? "on" : ""}"><span class="em">👰‍♀️</span>Вікуся</button>
       <button data-u="нестор" class="${who === "нестор" ? "on" : ""}"><span class="em">🤵</span>Нестор</button>
     </div>
-    <input class="in" id="pw" type="password" placeholder="Пароль" autocomplete="current-password">
-    <button class="btn rose block" id="go" style="margin-top:10px">Увійти</button>
+    <form id="lf" autocomplete="on"><input type="text" name="username" id="un" autocomplete="username" value="${esc(who)}" style="position:absolute;left:-9999px;width:1px;height:1px" tabindex="-1" aria-hidden="true">
+    <input class="in" id="pw" name="password" type="password" placeholder="Пароль" autocomplete="current-password">
+    <button class="btn rose block" id="go" type="submit" style="margin-top:10px">Увійти</button></form>
     <p class="muted small" id="err"></p></div></div>`;
-  $$(".who-pick button").forEach((b) => b.onclick = () => { who = b.dataset.u; $$(".who-pick button").forEach((x) => x.classList.toggle("on", x === b)); $("#pw").focus(); });
+  $$(".who-pick button").forEach((b) => b.onclick = (e) => { e.preventDefault(); who = b.dataset.u; $("#un").value = who; $$(".who-pick button").forEach((x) => x.classList.toggle("on", x === b)); $("#pw").focus(); });
   const go = async () => {
     if (!who) { $("#err").textContent = "Обери, хто входить"; return; }
     $("#go").disabled = true;
@@ -95,7 +96,7 @@ function renderLogin() {
       await reload();
     } catch (e) { $("#err").textContent = e.message; } finally { $("#go").disabled = false; }
   };
-  $("#go").onclick = go; $("#pw").onkeydown = (e) => e.key === "Enter" && go();
+  $("#lf").onsubmit = (e) => { e.preventDefault(); go(); };
 }
 
 // ---------- каркас ----------
