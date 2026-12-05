@@ -74,8 +74,8 @@ async function claude(uid: string, task: string, model: string, system: string, 
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model, max_tokens: maxTokens, system, messages: [{ role: "user", content: user }],
-      ...(tool ? { tools: [tool], tool_choice: { type: "tool", name: tool.name } } : {}) }),
+    body: JSON.stringify({ model, max_tokens: maxTokens, system: tool ? `${system}\n\nОбов'язково виклич інструмент ${tool.name} рівно один раз; жодного тексту поза ним.` : system, messages: [{ role: "user", content: user }],
+      ...(tool ? { tools: [tool], tool_choice: { type: "auto" } } : {}) }),
   });
   const out = await res.json();
   if (!res.ok) throw new Error(`Claude API: ${out?.error?.message || res.status}`);
@@ -87,7 +87,10 @@ async function claude(uid: string, task: string, model: string, system: string, 
   });
   if (tool) {
     const tu = (out.content || []).find((c: { type: string }) => c.type === "tool_use");
-    if (!tu) throw new Error("ШІ не повернув картку, спробуй ще раз");
+    if (!tu) {
+      const t = (out.content || []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("");
+      try { return parseJSON(t); } catch (_) { throw new Error("ШІ не повернув картку, спробуй ще раз"); }
+    }
     if (out.stop_reason === "max_tokens") throw new Error("Відповідь ШІ обрізалась — текст задовгий, спробуй ще раз");
     return tu.input;
   }
