@@ -278,7 +278,8 @@ function vIdeas() {
     return `<div class="card tap" data-item="${i.id}"><div class="row" style="align-items:flex-start">
       ${i.image_url ? `<img class="thumb" src="${esc(i.image_url)}" alt="">` : c.thumb ? `<img class="thumb" src="${esc(c.thumb)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
       <div class="grow"><div class="item-title">${esc(i.title)}</div>
-      ${c.idea ? `<div class="small" style="margin:3px 0">${esc(c.idea)}</div>` : ""}
+      ${c.idea ? `<div class="small" style="margin:3px 0">${esc(c.idea)}</div>` : sub === "reel" ? `<div class="small muted" style="margin:3px 0">Ідею ще не розібрано — відкрий і додай кадри</div>` : ""}
+      ${i.url ? `<a class="btn ghost sm" data-stop href="${esc(i.url)}" target="_blank" rel="noopener" style="margin:4px 0;text-decoration:none">▶ Переглянути</a>` : ""}
       ${c.how ? `<div class="small muted">→ ${esc(c.how)}</div>` : ""}
       ${(i.notes || [])[0] && sub !== "reel" ? `<div class="small" style="margin:3px 0">${esc(i.notes[0].text)}</div>` : ""}
       <div class="row wrap" style="margin-top:6px">${(i.tags || []).map((t) => `<span class="pill st-idea">#${esc(t)}</span>`).join("")}${i.status === "chosen" ? `<span class="pill st-chosen">Беремо ✓</span>` : ""}</div>
@@ -485,7 +486,10 @@ function openItem(id) {
       ${links.length ? `<dt>Сторінки</dt><dd>${links.map((l) => `<a href="${esc(l)}" target="_blank" rel="noopener">${esc(l.replace(/^https?:\/\/(www\.)?/, "").slice(0, 40))}</a>`).join("<br>")}</dd>` : ""}
     </dl>
     ${i.lat ? `<div class="minimap" id="mm"></div>` : isOffer ? `<button class="btn soft block" id="i-loc" style="margin:6px 0">📍 Знайти адресу через ШІ (Instagram, Google)</button>` : ""}
-    ${i.kind === "reel" ? `<div class="ai"><h4>Головна ідея</h4>${esc(c.idea || "—")}${c.how ? `<h4>Як застосувати</h4>${esc(c.how)}` : ""}${c.source_text ? `<h4>Опис з рілза</h4><div class="small muted">${esc(c.source_text)}</div>` : ""}</div>` : ""}
+    ${i.kind === "reel" ? `${i.image_url ? `<img src="${esc(i.image_url)}" style="width:100%;max-height:360px;object-fit:cover;border-radius:14px;margin-bottom:8px">` : ""}
+      ${i.url ? `<a class="btn rose block" href="${esc(i.url)}" target="_blank" rel="noopener" style="text-decoration:none;margin-bottom:8px">▶ Переглянути рілз</a>` : ""}
+      <button class="btn soft block" id="rl-again" style="margin-bottom:10px">📸 Додати кадри й розібрати ще раз</button>
+      <div class="ai"><h4>Головна ідея</h4>${esc(c.idea || "ще не розібрано")}${c.how ? `<h4>Як застосувати</h4>${esc(c.how)}` : ""}${c.source_text ? `<h4>Опис з рілза</h4><div class="small muted">${esc(c.source_text)}</div>` : ""}</div>` : ""}
     ${isOffer ? (i.card ? `<div class="sec-title"><h3>Картка ШІ</h3></div>${renderAICard(c, i.currency)}` : `<div class="note">Картки ще немає. Додай відповідь/умови нижче і натисни «Додати й оновити картку».</div>`) : ""}
     ${isOffer ? `<div class="sec-title"><h3>Змінити картку промптом</h3></div>
       <textarea class="in" id="p-text" style="min-height:64px" placeholder="Напр.: «перерахуй на 80 гостей», «вони дали знижку 10% на будні», «додай що корковий збір 0»"></textarea>
@@ -523,6 +527,7 @@ function openItem(id) {
     await run(() => api("ai_edit", { id: i.id, prompt: p }), "ШІ оновлює картку…"); refresh();
   });
   $("#i-edit", el).onclick = () => { sh.close(); sheetEdit(i); };
+  $("#rl-again", el) && ($("#rl-again", el).onclick = () => { sh.close(); sheetReel(i); });
   $("#i-loc", el) && ($("#i-loc", el).onclick = async () => { await locateItem(i.id); refresh(); });
   $("#i-del", el).onclick = async () => { if (!confirm(`Видалити «${i.title}»?`)) return; await run(() => api("delete", { table: "wed_items", id: i.id })); sh.close(); reload(); toast("Видалено"); };
 }
@@ -601,18 +606,53 @@ function md(t) {
   return esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").split(/\n/).map((l) => /^\s*[-•*]\s+/.test(l) ? `<li>${l.replace(/^\s*[-•*]\s+/, "")}</li>` : l.trim() ? `<p>${l}</p>` : "").join("").replace(/(<li>.*?<\/li>)+/g, (m) => `<ul>${m}</ul>`);
 }
 
-// рілз
-function sheetReel() {
-  const sh = sheet("🎬 Рілз / ТікТок", `
-    <label class="f">Посилання</label><input class="in" id="rl-url" placeholder="https://www.instagram.com/reel/… або tiktok.com/…" inputmode="url">
-    <label class="f">Що в рілзі (необов'язково, але допомагає)</label><textarea class="in" id="rl-text" placeholder="Напр.: арка з живих квітів і свічки вздовж проходу. Або встав опис/підпис з рілза"></textarea>
-    <p class="tiny muted">ШІ не дивиться відео — бере опис з посилання (TikTok віддає завжди, Instagram — не завжди). Якщо опису не буде, коротко напиши, що там.</p>
-    <button class="btn rose block" id="rl-go">✨ Зберегти ідею</button>`);
-  setTimeout(async () => { try { const t = await navigator.clipboard?.readText?.(); if (t && /instagram|tiktok|youtu/.test(t)) $("#rl-url", sh.el).value = t.trim(); } catch (_) {} }, 100);
+// рілз: кадри знімаємо в браузері (з запису екрана або скрінів), ШІ їх розглядає
+const toB64 = (canvas, q = 0.8) => canvas.toDataURL("image/jpeg", q).split(",")[1];
+function drawScaled(src, w, h, max = 640) {
+  const k = Math.min(1, max / Math.max(w, h)); const c = document.createElement("canvas");
+  c.width = Math.round(w * k); c.height = Math.round(h * k); c.getContext("2d").drawImage(src, 0, 0, c.width, c.height); return c;
+}
+async function videoFrames(file, n) {
+  const v = document.createElement("video"); v.muted = true; v.playsInline = true; v.preload = "auto"; v.src = URL.createObjectURL(file);
+  await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error("Не вдалося відкрити відео")); v.load(); });
+  const d = isFinite(v.duration) && v.duration > 0 ? v.duration : 10, out = [];
+  for (let i = 0; i < n; i++) {
+    v.currentTime = Math.min(d - 0.05, d * (i + 0.5) / n);
+    await new Promise((r) => { v.onseeked = r; setTimeout(r, 2500); });
+    out.push(toB64(drawScaled(v, v.videoWidth, v.videoHeight)));
+  }
+  URL.revokeObjectURL(v.src); return out;
+}
+async function filesToFrames(files) {
+  const list = [...files]; const vids = list.filter((f) => f.type.startsWith("video")), imgs = list.filter((f) => f.type.startsWith("image"));
+  const out = [];
+  for (const f of imgs.slice(0, 8)) { const b = await createImageBitmap(f); out.push(toB64(drawScaled(b, b.width, b.height, 768))); }
+  const left = 8 - out.length;
+  for (const f of vids) { if (out.length >= 8) break; out.push(...await videoFrames(f, Math.max(2, Math.min(6, Math.floor(left / vids.length))))); }
+  return out.slice(0, 8);
+}
+function sheetReel(i) {
+  const sh = sheet(i ? "🎬 Розібрати рілз ще раз" : "🎬 Рілз / ТікТок", `
+    <label class="f">Посилання</label><input class="in" id="rl-url" value="${esc(i?.url || "")}" placeholder="https://www.instagram.com/reel/… або tiktok.com/…" inputmode="url">
+    <label class="f">Що в рілзі (необов'язково)</label><textarea class="in" id="rl-text" placeholder="Напр.: ідея пози для фото біля води на заході сонця"></textarea>
+    <label class="f">📸 Запис екрана або скріни з рілза — ШІ розгляне кадри</label>
+    <input class="in" type="file" id="rl-files" accept="video/*,image/*" multiple>
+    <p class="tiny muted">Instagram не пускає ШІ до своїх відео. Щоб ШІ «подивився» рілз: зроби запис екрана, поки рілз грає (або 2–4 скріни), і додай сюди. TikTok обкладинку ШІ бачить і без цього. Посилання зберігається завжди — рілз можна відкрити з картки.</p>
+    <button class="btn rose block" id="rl-go">✨ Зберегти ${i ? "і розібрати" : "ідею"}</button>`);
+  if (!i) setTimeout(async () => { try { const t = await navigator.clipboard?.readText?.(); if (t && /instagram|tiktok|youtu/.test(t)) $("#rl-url", sh.el).value = t.trim(); } catch (_) {} }, 100);
   $("#rl-go", sh.el).onclick = async () => {
-    const url = $("#rl-url", sh.el).value.trim(), text = $("#rl-text", sh.el).value.trim();
-    if (!url && !text) return toast("Встав посилання");
-    try { await run(() => api("ai_reel", { url, text }), "ШІ витягує ідею…"); sh.close(); S.tab = "ideas"; S.sub.ideas = "reel"; reload(); toast("Ідею збережено"); } catch (_) {}
+    const url = $("#rl-url", sh.el).value.trim(), text = $("#rl-text", sh.el).value.trim(), files = $("#rl-files", sh.el).files;
+    if (!url && !text && !files.length) return toast("Встав посилання");
+    try {
+      const r = await run(async () => {
+        let frames = [];
+        if (files.length) { busy(false); busy(true, "Знімаю кадри з відео…"); frames = await filesToFrames(files); }
+        busy(false); busy(true, frames.length ? `ШІ розглядає ${frames.length} кадр(ів)…` : "ШІ читає опис…");
+        return api("ai_reel", { id: i?.id, url, text, frames });
+      }, "Зберігаю…");
+      sh.close(); S.tab = "ideas"; S.sub.ideas = "reel"; await reload();
+      toast(r.understood ? "✨ Ідею збережено" : "Рілз збережено з посиланням. Ідею ШІ не розібрав — додай запис екрана або скріни: картка → «📸 Розібрати ще раз»");
+    } catch (_) {}
   };
 }
 

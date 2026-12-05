@@ -502,40 +502,85 @@ ${notesText(item.notes)}
       }
       // ШІ: рілз/тікток → головна ідея
       case "ai_reel": {
-        const url = String(body.url || "").trim();
-        const meta = url ? await fetchReelMeta(url) : {};
+        const { data: old } = body.id ? await db.from("wed_items").select("*").eq("id", body.id).single() : { data: null };
+        const url = String(body.url ?? old?.url ?? "").trim();
         const extra = String(body.text || "").trim();
-        const source = [meta.title && `\u0417\u0430\u0433\u043E\u043B\u043E\u0432\u043E\u043A: ${meta.title}`, meta.author && `\u0410\u0432\u0442\u043E\u0440: ${meta.author}`, meta.description && `\u041E\u043F\u0438\u0441: ${meta.description}`, extra && `\u0412\u0456\u0434 \u043D\u0430\u0441: ${extra}`].filter(Boolean).join("\n");
-        if (!source) return json({ error: "\u041D\u0435 \u0432\u0434\u0430\u043B\u043E\u0441\u044F \u043F\u0440\u043E\u0447\u0438\u0442\u0430\u0442\u0438 \u043E\u043F\u0438\u0441 \u0440\u0456\u043B\u0437\u0430 (Instagram \u0447\u0430\u0441\u0442\u043E \u043F\u0440\u0438\u0445\u043E\u0432\u0443\u0454). \u0412\u0441\u0442\u0430\u0432 \u043E\u043F\u0438\u0441 \u0430\u0431\u043E \u043A\u043E\u0440\u043E\u0442\u043A\u043E \u0449\u043E \u0442\u0430\u043C \u0443 \u043F\u043E\u043B\u0456 \xAB\u0429\u043E \u0432 \u0440\u0456\u043B\u0437\u0456\xBB." }, 422);
-        const txt = await claude(
-          uid,
-          "reel",
-          MODEL_FAST,
-          `\u0422\u0438 \u0434\u043E\u043F\u043E\u043C\u0430\u0433\u0430\u0454\u0448 \u0412\u0456\u043A\u0443\u0441\u0456 \u0439 \u041D\u0435\u0441\u0442\u043E\u0440\u0443 \u0437\u0431\u0438\u0440\u0430\u0442\u0438 \u0456\u0434\u0435\u0457 \u0434\u043B\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F \u0437 \u0440\u0456\u043B\u0437\u0456\u0432/\u0442\u0456\u043A\u0442\u043E\u043A\u0456\u0432. \u0417\u0430 \u043E\u043F\u0438\u0441\u043E\u043C \u0432\u0456\u0434\u0435\u043E \u0432\u0438\u0437\u043D\u0430\u0447 \u0433\u043E\u043B\u043E\u0432\u043D\u0443 \u0456\u0434\u0435\u044E. \u041D\u0435 \u0432\u0438\u0433\u0430\u0434\u0443\u0439 \u0442\u043E\u0433\u043E, \u0447\u043E\u0433\u043E \u043D\u0435\u043C\u0430\u0454 \u0432 \u043E\u043F\u0438\u0441\u0456. \u042F\u043A\u0449\u043E \u0437 \u043E\u043F\u0438\u0441\u0443 \u043D\u0435\u043C\u043E\u0436\u043B\u0438\u0432\u043E \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u0442\u0438, \u044F\u043A\u0443 \u0456\u0434\u0435\u044E \u043F\u043E\u043A\u0430\u0437\u0443\u0454 \u0432\u0456\u0434\u0435\u043E (\u043B\u0438\u0448\u0435 \u0445\u0435\u0448\u0442\u0435\u0433\u0438, \u0456\u043C'\u044F \u0430\u0432\u0442\u043E\u0440\u0430, \xAB\u043F\u0435\u0440\u0435\u0433\u043B\u044F\u043D\u044C \u0432\u0456\u0434\u0435\u043E\xBB) \u2014 \u043F\u043E\u0441\u0442\u0430\u0432 ok=false. \u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0430\u0439 \u0443\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u043E\u044E \u0447\u0435\u0440\u0435\u0437 \u0456\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442 save_idea. \u041F\u043E\u043B\u044F:
-{"ok":true,"title":"\u043A\u043E\u0440\u043E\u0442\u043A\u0430 \u043D\u0430\u0437\u0432\u0430 \u0456\u0434\u0435\u0457 (\u0434\u043E 6 \u0441\u043B\u0456\u0432)","idea":"\u0433\u043E\u043B\u043E\u0432\u043D\u0430 \u0456\u0434\u0435\u044F 1-2 \u0440\u0435\u0447\u0435\u043D\u043D\u044F","category":"\u043E\u0434\u043D\u0435 \u0437: \u0414\u0435\u043A\u043E\u0440, \u0424\u043E\u0442\u043E/\u0432\u0456\u0434\u0435\u043E, \u0421\u0443\u043A\u043D\u044F \u0456 \u043E\u0431\u0440\u0430\u0437, \u0426\u0435\u0440\u0435\u043C\u043E\u043D\u0456\u044F, \u0411\u0430\u043D\u043A\u0435\u0442 \u0456 \u043C\u0435\u043D\u044E, \u0420\u043E\u0437\u0432\u0430\u0433\u0438, \u041C\u0443\u0437\u0438\u043A\u0430, \u0422\u043E\u0440\u0442, \u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u044F, \u041F\u043E\u0434\u0430\u0440\u0443\u043D\u043A\u0438 \u0433\u043E\u0441\u0442\u044F\u043C, \u041E\u0440\u0433\u0430\u043D\u0456\u0437\u0430\u0446\u0456\u044F, \u0406\u043D\u0448\u0435","how":"\u044F\u043A \u0437\u0430\u0441\u0442\u043E\u0441\u0443\u0432\u0430\u0442\u0438 \u0443 \u043D\u0430\u0441 (1 \u0440\u0435\u0447\u0435\u043D\u043D\u044F)","tags":["2-4 \u0442\u0435\u0433\u0438"]}`,
-          `\u041F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u044F: ${url || "\u2014"}
-${source}`,
-          800,
-          REEL_TOOL
-        );
-        const r = txt;
-        if (r.ok === false || !r.idea) return json({ error: "\u0417 \u043E\u043F\u0438\u0441\u0443 \u0440\u0456\u043B\u0437\u0430 \u043D\u0435 \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u043B\u043E \u0456\u0434\u0435\u044E. \u041D\u0430\u043F\u0438\u0448\u0438 1-2 \u0440\u0435\u0447\u0435\u043D\u043D\u044F\u043C\u0438, \u0449\u043E \u0442\u0430\u043C \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u043E, \u0443 \u043F\u043E\u043B\u0456 \xAB\u0429\u043E \u0432 \u0440\u0456\u043B\u0437\u0456\xBB." }, 422);
+        const frames = (Array.isArray(body.frames) ? body.frames : []).filter((f) => typeof f === "string" && f.length < 6e5).slice(0, 8);
+        const meta = url ? await fetchReelMeta(url) : {};
+        if (meta.thumb && frames.length < 8) {
+          try {
+            const r2 = await fetch(meta.thumb);
+            if (r2.ok && (r2.headers.get("content-type") || "").includes("image")) {
+              const b = new Uint8Array(await r2.arrayBuffer());
+              if (b.length < 15e5) {
+                let bin = "";
+                for (let i = 0; i < b.length; i += 32768) bin += String.fromCharCode(...b.subarray(i, i + 32768));
+                frames.unshift(btoa(bin));
+              }
+            }
+          } catch (_) {
+          }
+        }
+        const prevNotes = old ? notesText(old.notes) : "";
+        const source = [meta.title && `\u0417\u0430\u0433\u043E\u043B\u043E\u0432\u043E\u043A: ${meta.title}`, meta.author && `\u0410\u0432\u0442\u043E\u0440: ${meta.author}`, meta.description && `\u041E\u043F\u0438\u0441: ${meta.description}`, prevNotes && `\u041F\u043E\u043F\u0435\u0440\u0435\u0434\u043D\u0456 \u043D\u043E\u0442\u0430\u0442\u043A\u0438:
+${prevNotes}`, extra && `\u0412\u0456\u0434 \u043D\u0430\u0441: ${extra}`].filter(Boolean).join("\n");
+        let r = { ok: false };
+        if (source || frames.length) {
+          const content = frames.map((f) => ({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: f } }));
+          content.push({ type: "text", text: `\u041F\u043E\u0441\u0438\u043B\u0430\u043D\u043D\u044F: ${url || "\u2014"}
+${source || "(\u043E\u043F\u0438\u0441\u0443 \u043D\u0435\u043C\u0430\u0454 \u2014 \u0441\u0443\u0434\u0438 \u0437 \u043A\u0430\u0434\u0440\u0456\u0432)"}${frames.length ? `
+
+\u0412\u0438\u0449\u0435 ${frames.length} \u043A\u0430\u0434\u0440(\u0438) \u0437 \u0446\u044C\u043E\u0433\u043E \u0432\u0456\u0434\u0435\u043E \u043F\u043E \u043F\u043E\u0440\u044F\u0434\u043A\u0443.` : ""}` });
+          r = await claude(
+            uid,
+            "reel",
+            frames.length ? MODEL_SMART : MODEL_FAST,
+            `\u0422\u0438 \u0434\u043E\u043F\u043E\u043C\u0430\u0433\u0430\u0454\u0448 \u0412\u0456\u043A\u0443\u0441\u0456 \u0439 \u041D\u0435\u0441\u0442\u043E\u0440\u0443 \u0437\u0431\u0438\u0440\u0430\u0442\u0438 \u0456\u0434\u0435\u0457 \u0434\u043B\u044F \u0432\u0435\u0441\u0456\u043B\u043B\u044F \u0437 \u0440\u0456\u043B\u0437\u0456\u0432/\u0442\u0456\u043A\u0442\u043E\u043A\u0456\u0432. \u0422\u043E\u0431\u0456 \u0434\u0430\u044E\u0442\u044C \u043A\u0430\u0434\u0440\u0438 \u0437 \u0432\u0456\u0434\u0435\u043E (\u044F\u043A\u0449\u043E \u0454), \u043E\u043F\u0438\u0441 \u0456 \u043D\u043E\u0442\u0430\u0442\u043A\u0438. \u0423\u0432\u0430\u0436\u043D\u043E \u0440\u043E\u0437\u0433\u043B\u044F\u043D\u044C \u043A\u0430\u0434\u0440\u0438: \u0449\u043E \u043F\u043E\u043A\u0430\u0437\u0430\u043D\u043E, \u044F\u043A\u0438\u0439 \u0434\u0435\u043A\u043E\u0440, \u043F\u043E\u0437\u0430, \u043B\u043E\u043A\u0430\u0446\u0456\u044F, \u043F\u0440\u0438\u0439\u043E\u043C \u0437\u0439\u043E\u043C\u043A\u0438, \u0442\u0435\u043A\u0441\u0442 \u043D\u0430 \u0435\u043A\u0440\u0430\u043D\u0456. \u0412\u0438\u0437\u043D\u0430\u0447 \u0433\u043E\u043B\u043E\u0432\u043D\u0443 \u0432\u0435\u0441\u0456\u043B\u044C\u043D\u0443 \u0456\u0434\u0435\u044E. \u041D\u0435 \u0432\u0438\u0433\u0430\u0434\u0443\u0439 \u0442\u043E\u0433\u043E, \u0447\u043E\u0433\u043E \u043D\u0435 \u0432\u0438\u0434\u043D\u043E \u0456 \u043D\u0435 \u043D\u0430\u043F\u0438\u0441\u0430\u043D\u043E. \u042F\u043A\u0449\u043E \u0456\u0434\u0435\u044E \u0437\u0440\u043E\u0437\u0443\u043C\u0456\u0442\u0438 \u043D\u0435\u043C\u043E\u0436\u043B\u0438\u0432\u043E \u2014 ok=false. \u0412\u0456\u0434\u043F\u043E\u0432\u0456\u0434\u0430\u0439 \u0443\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u043E\u044E \u0447\u0435\u0440\u0435\u0437 \u0456\u043D\u0441\u0442\u0440\u0443\u043C\u0435\u043D\u0442 save_idea. \u041F\u043E\u043B\u044F: ok; title \u2014 \u043A\u043E\u0440\u043E\u0442\u043A\u0430 \u043D\u0430\u0437\u0432\u0430 \u0456\u0434\u0435\u0457 \u0434\u043E 6 \u0441\u043B\u0456\u0432; idea \u2014 \u0433\u043E\u043B\u043E\u0432\u043D\u0430 \u0456\u0434\u0435\u044F 1-3 \u0440\u0435\u0447\u0435\u043D\u043D\u044F, \u043A\u043E\u043D\u043A\u0440\u0435\u0442\u043D\u043E (\u0449\u043E \u0441\u0430\u043C\u0435 \u0432\u0438\u0434\u043D\u043E); category \u2014 \u043E\u0434\u043D\u0435 \u0437: \u0414\u0435\u043A\u043E\u0440, \u0424\u043E\u0442\u043E/\u0432\u0456\u0434\u0435\u043E, \u0421\u0443\u043A\u043D\u044F \u0456 \u043E\u0431\u0440\u0430\u0437, \u0426\u0435\u0440\u0435\u043C\u043E\u043D\u0456\u044F, \u0411\u0430\u043D\u043A\u0435\u0442 \u0456 \u043C\u0435\u043D\u044E, \u0420\u043E\u0437\u0432\u0430\u0433\u0438, \u041C\u0443\u0437\u0438\u043A\u0430, \u0422\u043E\u0440\u0442, \u0417\u0430\u043F\u0440\u043E\u0448\u0435\u043D\u043D\u044F, \u041F\u043E\u0434\u0430\u0440\u0443\u043D\u043A\u0438 \u0433\u043E\u0441\u0442\u044F\u043C, \u041E\u0440\u0433\u0430\u043D\u0456\u0437\u0430\u0446\u0456\u044F, \u0406\u043D\u0448\u0435; how \u2014 \u044F\u043A \u0437\u0430\u0441\u0442\u043E\u0441\u0443\u0432\u0430\u0442\u0438 \u0443 \u043D\u0430\u0441, 1 \u0440\u0435\u0447\u0435\u043D\u043D\u044F; tags \u2014 2-4 \u0442\u0435\u0433\u0438.`,
+            content,
+            1500,
+            REEL_TOOL
+          ).catch((e) => ({ ok: false, err: e.message }));
+        }
+        const understood = r.ok !== false && !!r.idea;
+        let image_path = old?.image_path || null;
+        const firstUser = (Array.isArray(body.frames) ? body.frames : [])[0];
+        if (typeof firstUser === "string" && !image_path) {
+          const bytes = Uint8Array.from(atob(firstUser), (c) => c.charCodeAt(0));
+          const path = `reels/${crypto.randomUUID()}.jpg`;
+          const up = await db.storage.from(BUCKET).upload(path, bytes, { contentType: "image/jpeg" });
+          if (!up.error) image_path = path;
+        }
+        const notes = [...old?.notes || [], ...extra ? [{ by: uid, by_name: me.display_name, at: (/* @__PURE__ */ new Date()).toISOString(), text: extra }] : []];
         const row = {
           kind: "reel",
-          title: r.title || "\u0406\u0434\u0435\u044F",
-          category: r.category || "\u0406\u043D\u0448\u0435",
-          url,
-          card: { idea: r.idea, how: r.how, thumb: meta.thumb || null, author: meta.author || null, source_text: (meta.description || meta.title || "").slice(0, 600) },
-          tags: r.tags || [],
-          status: "idea",
-          notes: extra ? [{ by: uid, by_name: me.display_name, at: (/* @__PURE__ */ new Date()).toISOString(), text: extra }] : [],
-          created_by: uid,
-          updated_by: uid
+          url: url || null,
+          image_path,
+          notes,
+          updated_by: uid,
+          updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+          title: understood ? r.title || "\u0406\u0434\u0435\u044F" : old?.title || (extra ? extra.slice(0, 60) : "\u0420\u0456\u043B\u0437 \u0431\u0435\u0437 \u043E\u043F\u0438\u0441\u0443"),
+          category: understood ? r.category || "\u0406\u043D\u0448\u0435" : old?.category || "\u0406\u043D\u0448\u0435",
+          card: {
+            ...old?.card || {},
+            ...understood ? { idea: r.idea, how: r.how, pending: false } : { pending: true },
+            thumb: old?.card?.thumb || meta.thumb || null,
+            author: meta.author || old?.card?.author || null,
+            source_text: (meta.description || meta.title || old?.card?.source_text || "").slice(0, 600),
+            frames_seen: frames.length
+          },
+          tags: understood ? r.tags || [] : old?.tags || []
         };
-        const { data, error } = await db.from("wed_items").insert(row).select("*").single();
-        if (error) throw error;
-        await log(uid, "create", "wed_items", data.id, `\u0434\u043E\u0434\u0430\u0432(\u043B\u0430) \u0440\u0456\u043B\u0437 \xAB${data.title}\xBB`);
-        return json({ row: data });
+        let data;
+        if (old) {
+          ({ data } = await db.from("wed_items").update(row).eq("id", old.id).select("*").single());
+        } else {
+          const ins = await db.from("wed_items").insert({ ...row, status: "idea", created_by: uid }).select("*").single();
+          if (ins.error) throw ins.error;
+          data = ins.data;
+          await log(uid, "create", "wed_items", data.id, `\u0434\u043E\u0434\u0430\u0432(\u043B\u0430) \u0440\u0456\u043B\u0437 \xAB${data.title}\xBB`);
+        }
+        if (old && understood) await log(uid, "ai", "wed_items", old.id, `\u0428\u0406 \u0440\u043E\u0437\u0456\u0431\u0440\u0430\u0432 \u0440\u0456\u043B\u0437 \xAB${data.title}\xBB`);
+        return json({ row: data, understood });
       }
       // ШІ: порівняння вибраних карток
       case "ai_compare": {

@@ -64,7 +64,7 @@ async function log(uid: string, action: string, entity: string, entity_id: strin
 
 // ---------- Claude ----------
 type Tool = { name: string; description: string; input_schema: Record<string, unknown> };
-async function claude(uid: string, task: string, model: string, system: string, user: string, maxTokens = 3000, tool?: Tool): Promise<any> {
+async function claude(uid: string, task: string, model: string, system: string, user: string | any[], maxTokens = 3000, tool?: Tool): Promise<any> {
   const key = Deno.env.get("ANTHROPIC_API_KEY");
   if (!key) throw new Error("Немає ANTHROPIC_API_KEY у секретах Supabase");
   const start = new Date(); start.setDate(1); start.setHours(0, 0, 0, 0);
@@ -443,28 +443,56 @@ Deno.serve(async (req) => {
 
       // ШІ: рілз/тікток → головна ідея
       case "ai_reel": {
-        const url = String(body.url || "").trim();
-        const meta = url ? await fetchReelMeta(url) : {};
+        // id — повторний аналіз існуючого рілза; frames — кадри/скріни з рілза (jpeg base64), зняті в браузері
+        const { data: old } = body.id ? await db.from("wed_items").select("*").eq("id", body.id).single() : { data: null };
+        const url = String(body.url ?? old?.url ?? "").trim();
         const extra = String(body.text || "").trim();
-        const source = [meta.title && `Заголовок: ${meta.title}`, meta.author && `Автор: ${meta.author}`, meta.description && `Опис: ${meta.description}`, extra && `Від нас: ${extra}`].filter(Boolean).join("\n");
-        if (!source) return json({ error: "Не вдалося прочитати опис рілза (Instagram часто приховує). Встав опис або коротко що там у полі «Що в рілзі»." }, 422);
-        const txt = await claude(uid, "reel", MODEL_FAST,
-          `Ти допомагаєш Вікусі й Нестору збирати ідеї для весілля з рілзів/тіктоків. За описом відео визнач головну ідею. Не вигадуй того, чого немає в описі. Якщо з опису неможливо зрозуміти, яку ідею показує відео (лише хештеги, ім'я автора, «переглянь відео») — постав ok=false. Відповідай українською через інструмент save_idea. Поля:
-{"ok":true,"title":"коротка назва ідеї (до 6 слів)","idea":"головна ідея 1-2 речення","category":"одне з: Декор, Фото/відео, Сукня і образ, Церемонія, Банкет і меню, Розваги, Музика, Торт, Запрошення, Подарунки гостям, Організація, Інше","how":"як застосувати у нас (1 речення)","tags":["2-4 теги"]}`,
-          `Посилання: ${url || "—"}\n${source}`, 800, REEL_TOOL);
-        const r = txt;
-        if (r.ok === false || !r.idea) return json({ error: "З опису рілза не зрозуміло ідею. Напиши 1-2 реченнями, що там показано, у полі «Що в рілзі»." }, 422);
-        const row = {
-          kind: "reel", title: r.title || "Ідея", category: r.category || "Інше", url,
-          card: { idea: r.idea, how: r.how, thumb: meta.thumb || null, author: meta.author || null, source_text: (meta.description || meta.title || "").slice(0, 600) },
-          tags: r.tags || [], status: "idea",
-          notes: extra ? [{ by: uid, by_name: me.display_name, at: new Date().toISOString(), text: extra }] : [],
-          created_by: uid, updated_by: uid,
+        const frames: string[] = (Array.isArray(body.frames) ? body.frames : []).filter((f: unknown) => typeof f === "string" && f.length < 600000).slice(0, 8);
+        const meta: Record<string, string> = url ? await fetchReelMeta(url) : {};
+        // обкладинка TikTok/OG як ще один кадр
+        if (meta.thumb && frames.length < 8) {
+          try { const r = await fetch(meta.thumb); if (r.ok && (r.headers.get("content-type") || "").includes("image")) {
+            const b = new Uint8Array(await r.arrayBuffer()); if (b.length < 1.5e6) { let bin = ""; for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode(...b.subarray(i, i + 0x8000)); frames.unshift(btoa(bin)); } } } catch (_) { /* */ }
+        }
+        const prevNotes = old ? notesText(old.notes) : "";
+        const source = [meta.title && `Заголовок: ${meta.title}`, meta.author && `Автор: ${meta.author}`, meta.description && `Опис: ${meta.description}`, prevNotes && `Попередні нотатки:\n${prevNotes}`, extra && `Від нас: ${extra}`].filter(Boolean).join("\n");
+        let r: any = { ok: false };
+        if (source || frames.length) {
+          const content: any[] = frames.map((f) => ({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: f } }));
+          content.push({ type: "text", text: `Посилання: ${url || "—"}\n${source || "(опису немає — суди з кадрів)"}${frames.length ? `\n\nВище ${frames.length} кадр(и) з цього відео по порядку.` : ""}` });
+          r = await claude(uid, "reel", frames.length ? MODEL_SMART : MODEL_FAST,
+            `Ти допомагаєш Вікусі й Нестору збирати ідеї для весілля з рілзів/тіктоків. Тобі дають кадри з відео (якщо є), опис і нотатки. Уважно розглянь кадри: що показано, який декор, поза, локація, прийом зйомки, текст на екрані. Визнач головну весільну ідею. Не вигадуй того, чого не видно і не написано. Якщо ідею зрозуміти неможливо — ok=false. Відповідай українською через інструмент save_idea. Поля: ok; title — коротка назва ідеї до 6 слів; idea — головна ідея 1-3 речення, конкретно (що саме видно); category — одне з: Декор, Фото/відео, Сукня і образ, Церемонія, Банкет і меню, Розваги, Музика, Торт, Запрошення, Подарунки гостям, Організація, Інше; how — як застосувати у нас, 1 речення; tags — 2-4 теги.`,
+            content, 1500, REEL_TOOL).catch((e: Error) => ({ ok: false, err: e.message }));
+        }
+        const understood = r.ok !== false && !!r.idea;
+        // перший кадр — мініатюра в картці
+        let image_path = old?.image_path || null;
+        const firstUser = (Array.isArray(body.frames) ? body.frames : [])[0];
+        if (typeof firstUser === "string" && !image_path) {
+          const bytes = Uint8Array.from(atob(firstUser), (c) => c.charCodeAt(0));
+          const path = `reels/${crypto.randomUUID()}.jpg`;
+          const up = await db.storage.from(BUCKET).upload(path, bytes, { contentType: "image/jpeg" });
+          if (!up.error) image_path = path;
+        }
+        const notes = [...(old?.notes || []), ...(extra ? [{ by: uid, by_name: me.display_name, at: new Date().toISOString(), text: extra }] : [])];
+        const row: Record<string, unknown> = {
+          kind: "reel", url: url || null, image_path, notes, updated_by: uid, updated_at: new Date().toISOString(),
+          title: understood ? (r.title || "Ідея") : (old?.title || (extra ? extra.slice(0, 60) : "Рілз без опису")),
+          category: understood ? (r.category || "Інше") : (old?.category || "Інше"),
+          card: { ...(old?.card || {}), ...(understood ? { idea: r.idea, how: r.how, pending: false } : { pending: true }),
+            thumb: old?.card?.thumb || meta.thumb || null, author: meta.author || old?.card?.author || null,
+            source_text: (meta.description || meta.title || old?.card?.source_text || "").slice(0, 600), frames_seen: frames.length },
+          tags: understood ? (r.tags || []) : (old?.tags || []),
         };
-        const { data, error } = await db.from("wed_items").insert(row).select("*").single();
-        if (error) throw error;
-        await log(uid, "create", "wed_items", data.id, `додав(ла) рілз «${data.title}»`);
-        return json({ row: data });
+        let data;
+        if (old) { ({ data } = await db.from("wed_items").update(row).eq("id", old.id).select("*").single()); }
+        else {
+          const ins = await db.from("wed_items").insert({ ...row, status: "idea", created_by: uid }).select("*").single();
+          if (ins.error) throw ins.error; data = ins.data;
+          await log(uid, "create", "wed_items", data.id, `додав(ла) рілз «${data.title}»`);
+        }
+        if (old && understood) await log(uid, "ai", "wed_items", old.id, `ШІ розібрав рілз «${data.title}»`);
+        return json({ row: data, understood });
       }
 
       // ШІ: порівняння вибраних карток
