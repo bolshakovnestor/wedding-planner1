@@ -337,7 +337,7 @@ Deno.serve(async (req) => {
           const changed = Object.keys(row).filter((k) => JSON.stringify(old?.[k]) !== JSON.stringify(row[k]));
           if (changed.length) {
             const name = table === "wed_guests" ? `гостя «${data.name}»` : `${KIND_UA[data.kind] || "запис"} «${data.title}»`;
-            const what = changed.includes("status") ? ` → статус «${data.status}»` : changed.includes("notes") ? " (нова відповідь/нотатка)" : "";
+            const what = changed.includes("status") ? ` → статус «${({ idea: "Ідея", contacted: "Написали", offer: "Є пропозиція", shortlist: "У фіналі", chosen: "Обрали", rejected: "Відмова", planned: "Під питанням", invited: "Запрошено", confirmed: "Буде", maybe: "Можливо", declined: "Не буде" } as Record<string, string>)[data.status] || data.status}»` : changed.includes("notes") ? " (нова відповідь/нотатка)" : "";
             await log(uid, row.archived ? "delete" : "update", table, body.id, `змінив(ла) ${name}${what}`);
           }
           return json({ row: data });
